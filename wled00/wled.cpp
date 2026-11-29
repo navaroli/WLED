@@ -2,6 +2,9 @@
 #include "wled.h"
 #include "wled_ethernet.h"
 #include "ota_update.h"
+#ifdef WLED_QEMU_SIM
+#include "qemu_openeth.h"
+#endif
 #ifdef WLED_ENABLE_AOTA
   #define NO_OTA_PORT
   #include <ArduinoOTA.h>
@@ -434,7 +437,7 @@ void WLED::setup()
   }
 #endif
 
-#if defined(ARDUINO_ARCH_ESP32)
+#if defined(ARDUINO_ARCH_ESP32) && !defined(WLED_QEMU_SIM)
   DEBUG_PRINTF_P(PSTR("TX power: %d/%d\n"), WiFi.getTxPower(), txPower);
 #endif
 
@@ -468,9 +471,19 @@ void WLED::setup()
   updateFSInfo();
 
   // generate module IDs must be done before AP setup
+#ifdef WLED_QEMU_SIM
+  {
+    uint8_t mac[6] = {0};
+    qemuOpenEthLocalMAC(mac);
+    char macStr[13];
+    sprintf_P(macStr, PSTR("%02x%02x%02x%02x%02x%02x"), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    escapedMac = macStr;
+  }
+#else
   escapedMac = WiFi.macAddress();
   escapedMac.replace(":", "");
   escapedMac.toLowerCase();
+#endif
 
   WLED_SET_AP_SSID(); // otherwise it is empty on first boot until config is saved
   multiWiFi.push_back(WiFiConfig(CLIENT_SSID,CLIENT_PASS)); // initialise vector with default WiFi
@@ -506,6 +519,10 @@ void WLED::setup()
   if (strcmp(multiWiFi[0].clientSSID, DEFAULT_CLIENT_SSID) == 0 && !configBackupExists())
     showWelcomePage = true;
 
+#ifdef WLED_QEMU_SIM
+  showWelcomePage = false;
+  qemuOpenEthInit();
+#else
   #ifndef ESP8266
   WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
   WiFi.persistent(true); // storing credentials in NVM fixes boot-up pause as connection is much faster, is disabled after first connection
@@ -519,6 +536,7 @@ void WLED::setup()
   WiFi.onEvent(WiFiEvent);
   WiFi.mode(WIFI_STA); // enable scanning
   findWiFi(true);      // start scanning for available WiFi-s
+#endif
 
   // all GPIOs are allocated at this point
   serialCanRX = !PinManager::isPinAllocated(hardwareRX); // Serial RX pin (GPIO 3 on ESP32 and ESP8266)
@@ -688,6 +706,13 @@ void WLED::initConnection()
   ws.onEvent(wsEvent);
   #endif
 
+#ifdef WLED_QEMU_SIM
+  showWelcomePage = false;
+  lastReconnectAttempt = millis();
+  qemuOpenEthInit();
+  return;
+#endif
+
 #ifndef WLED_DISABLE_ESPNOW
   if (statusESPNow == ESP_NOW_STATE_ON) {
     DEBUG_PRINTLN(F("ESP-NOW stopping."));
@@ -843,10 +868,11 @@ void WLED::initInterfaces()
     alexaInit();
 #endif
 
-#ifdef WLED_ENABLE_AOTA
+#if defined(WLED_ENABLE_AOTA) && !defined(WLED_QEMU_SIM)
   if (aOtaEnabled) ArduinoOTA.begin();
 #endif
 
+#ifndef WLED_QEMU_SIM
   // Set up mDNS responder:
   if (strlen(cmDNS) > 0) {
     // "end" must be called before "begin" is called a 2nd time
@@ -859,6 +885,7 @@ void WLED::initInterfaces()
     MDNS.addService("wled", "tcp", 80);
     MDNS.addServiceTxt("wled", "tcp", "mac", escapedMac.c_str());
   }
+#endif
   server.begin();
 
   if (udpPort > 0 && udpPort != ntpLocalPort) {
@@ -880,6 +907,23 @@ void WLED::initInterfaces()
 
 void WLED::handleConnection()
 {
+#ifdef WLED_QEMU_SIM
+  if (lastReconnectAttempt == 0 || forceReconnect) {
+    initConnection();
+    interfacesInited = false;
+    forceReconnect = false;
+    wasConnected = false;
+    return;
+  }
+  if (Network.isConnected() && !interfacesInited) {
+    Serial.print(F("[qemu_openeth] WLED connected! IP: "));
+    Serial.println(Network.localIP());
+    initInterfaces();
+    userConnected();
+    UsermodManager::connected();
+  }
+  return;
+#endif
   static bool scanDone = true;
   static byte stacO = 0;
   const unsigned long now = millis();

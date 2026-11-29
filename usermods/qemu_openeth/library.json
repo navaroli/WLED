@@ -1,0 +1,5 @@
+{
+  "name": "qemu_openeth",
+  "build": { "libArchive": false },
+  "dependencies": {}
+}

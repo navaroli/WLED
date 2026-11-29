@@ -1,0 +1,5 @@
+{
+  "name": "itg_subs",
+  "build": { "libArchive": false },
+  "dependencies": {}
+}

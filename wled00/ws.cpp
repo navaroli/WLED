@@ -18,7 +18,11 @@ static uint16_t wsLiveClientId = 0;
 static unsigned long wsLastLiveTime = 0;
 //static uint8_t* wsFrameBuffer = nullptr;
 
+#ifdef WLED_QEMU_SIM
+#define WS_LIVE_INTERVAL 33
+#else
 #define WS_LIVE_INTERVAL 40
+#endif
 
 void wsEvent(AsyncWebSocket * server, AsyncWebSocketClient * client, AwsEventType type, void * arg, uint8_t *data, size_t len)
 {

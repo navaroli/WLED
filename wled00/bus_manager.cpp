@@ -249,12 +249,18 @@ void BusDigital::applyBriLimit(uint8_t newBri) {
 void BusDigital::show() {
   if (!_valid) return;
   _NPBbri = (_NPBbri * _bri) / 255;      // total applied brightness for use in restoreColorLossy (see applyBriLimit())
+#ifndef WLED_QEMU_SIM
   PolyBus::show(_busPtr, _iType, _skip); // faster if buffer consistency is not important (no skipped LEDs)
+#endif
 }
 
 bool BusDigital::canShow() const {
   if (!_valid) return true;
+#ifdef WLED_QEMU_SIM
+  return true;
+#else
   return PolyBus::canShow(_busPtr, _iType);
+#endif
 }
 
 //If LEDs are skipped, it is possible to use the first as a status LED.
@@ -379,7 +385,9 @@ bool BusDigital::isI2S() {
 
 void BusDigital::begin() {
   if (!_valid) return;
+#ifndef WLED_QEMU_SIM
   PolyBus::begin(_busPtr, _iType, _pins, _frequencykHz);
+#endif
 }
 
 void BusDigital::cleanup() {

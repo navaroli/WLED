@@ -1,7 +1,13 @@
 #include "Network.h"
+#ifdef WLED_QEMU_SIM
+#include "qemu_openeth.h"
+#endif
 
 IPAddress NetworkClass::localIP()
 {
+#ifdef WLED_QEMU_SIM
+  return qemuOpenEthLocalIP();
+#endif
   IPAddress localIP;
 #if defined(ARDUINO_ARCH_ESP32) && defined(WLED_USE_ETHERNET)
   localIP = ETH.localIP();
@@ -19,6 +25,9 @@ IPAddress NetworkClass::localIP()
 
 IPAddress NetworkClass::subnetMask()
 {
+#ifdef WLED_QEMU_SIM
+  return qemuOpenEthSubnetMask();
+#endif
 #if defined(ARDUINO_ARCH_ESP32) && defined(WLED_USE_ETHERNET)
   if (ETH.localIP()[0] != 0) {
     return ETH.subnetMask();
@@ -32,6 +41,9 @@ IPAddress NetworkClass::subnetMask()
 
 IPAddress NetworkClass::gatewayIP()
 {
+#ifdef WLED_QEMU_SIM
+  return qemuOpenEthGatewayIP();
+#endif
 #if defined(ARDUINO_ARCH_ESP32) && defined(WLED_USE_ETHERNET)
   if (ETH.localIP()[0] != 0) {
       return ETH.gatewayIP();
@@ -45,6 +57,10 @@ IPAddress NetworkClass::gatewayIP()
 
 void NetworkClass::localMAC(uint8_t* MAC)
 {
+#ifdef WLED_QEMU_SIM
+  qemuOpenEthLocalMAC(MAC);
+  return;
+#endif
 #if defined(ARDUINO_ARCH_ESP32) && defined(WLED_USE_ETHERNET)
   // ETH.macAddress(MAC); // Does not work because of missing ETHClass:: in ETH.ccp
 
@@ -73,11 +89,17 @@ void NetworkClass::localMAC(uint8_t* MAC)
 
 bool NetworkClass::isConnected()
 {
+#ifdef WLED_QEMU_SIM
+  return qemuOpenEthConnected();
+#endif
   return (WiFi.localIP()[0] != 0 && WiFi.status() == WL_CONNECTED) || isEthernet();
 }
 
 bool NetworkClass::isEthernet()
 {
+#ifdef WLED_QEMU_SIM
+  return qemuOpenEthConnected();
+#endif
 #if defined(ARDUINO_ARCH_ESP32) && defined(WLED_USE_ETHERNET)
   return (ETH.localIP()[0] != 0) && ETH.linkUp();
 #endif
