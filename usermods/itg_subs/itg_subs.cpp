@@ -11,8 +11,10 @@ struct BossCheckerRuntime {
 };
 
 static BossCheckerRuntime s_bossRt[2];  // 0 = left (Seg 0), 1 = right (Seg 1)
-static uint8_t s_ringFillFxId    = 255;
-static uint8_t s_bossCheckerFxId = 255;
+static uint8_t s_ringFillFxId      = 255;
+static uint8_t s_bossCheckerFxId   = 255;
+static uint8_t s_toastyBurstFxId   = 255;
+static uint8_t s_crownPrestigeFxId = 255;
 
 static const char _data_FX_MODE_ITG_RING_FILL[] PROGMEM =
   "ITG Ring Fill@Fill time,Softness,Top LED,,,Top to Bottom;Fill,Bg;!;01;sx=50,ix=80,c1=0,o1=0";
@@ -162,6 +164,323 @@ static void mode_itg_boss_checker() {
   }
 }
 
+static const char _data_FX_MODE_ITG_TOASTY_BURST[] PROGMEM =
+  "ITG Toasty Burst@Spark speed,Spark density,Flash decay,,;Amber,Flash,Ember;!;01;sx=170,ix=185,c1=90";
+
+/*
+ * Mid-song 250-combo "Toasty!" celebration tailored for a 12-IC circular subwoofer ring:
+ *   - Instant frame-0 white-gold impact flash decaying quadratically into warm pulsing amber/ember.
+ *   - Crackling golden/white-hot firework embers with circular neighbor bloom around the ring.
+ *   - Secondary mid-burst 3-point firework pop around ~850ms to punctuate the 2s duration.
+ *   - Spark speed   (sx): ember decay & shimmer tempo (higher = snappier crackle)
+ *   - Spark density (ix): firework ignition probability per frame
+ *   - Flash decay   (c1): initial white-gold impact duration in 4ms steps (c1=90 -> 360ms, min 120ms)
+ */
+static void mode_itg_toasty_burst() {
+  const unsigned n = SEGLEN;
+  if (n == 0) return;
+
+  constexpr unsigned MAX_SPARK_LEDS = 32;
+  struct ToastyState {
+    unsigned long startMs;
+    unsigned long lastMs;
+    uint8_t       secondPopDone;
+    uint8_t       heat[MAX_SPARK_LEDS];
+    uint8_t       whiteHot[MAX_SPARK_LEDS];
+  };
+
+  if (!SEGENV.allocateData(sizeof(ToastyState))) {
+    SEGMENT.fill(SEGCOLOR(0));
+    return;
+  }
+  ToastyState* st = reinterpret_cast<ToastyState*>(SEGENV.data);
+  const unsigned long now = millis();
+  const unsigned count = (n < MAX_SPARK_LEDS) ? n : MAX_SPARK_LEDS;
+
+  if (SEGENV.call == 0 || st->startMs == 0) {
+    st->startMs       = now;
+    st->lastMs        = now;
+    st->secondPopDone = 0;
+    for (unsigned i = 0; i < count; i++) {
+      // Seed immediate crackling hot embers right behind the frame-0 flash
+      st->heat[i]     = hw_random8(110, 240);
+      st->whiteHot[i] = (hw_random8() < 110) ? 1 : 0;
+    }
+  }
+
+  unsigned long dt = now - st->lastMs;
+  if (dt > 200UL) dt = 200UL;
+  st->lastMs = now;
+  const unsigned long elapsed = now - st->startMs;
+
+  // Frame-rate independent ember decay (higher sx = snappier crackle)
+  const float decayPerSec = 260.0f + static_cast<float>(SEGMENT.speed) * 2.2f;
+  const uint8_t decayStep = static_cast<uint8_t>(min(255.0f, (decayPerSec * static_cast<float>(dt)) / 1000.0f));
+  for (unsigned i = 0; i < count; i++) {
+    st->heat[i] = (st->heat[i] > decayStep) ? static_cast<uint8_t>(st->heat[i] - decayStep) : 0;
+  }
+
+  // Secondary punchy 3-point firework pop ~850ms into the 2s Toasty
+  if (!st->secondPopDone && elapsed >= 850UL) {
+    st->secondPopDone = 1;
+    const unsigned offset = hw_random8(static_cast<uint8_t>(count));
+    const unsigned stride = (count >= 3) ? (count / 3) : 1;
+    for (unsigned k = 0; k < 3; k++) {
+      const unsigned idx = (offset + k * stride) % count;
+      st->heat[idx]     = 255;
+      st->whiteHot[idx] = 1;
+      const unsigned prev = (idx + count - 1) % count;
+      const unsigned next = (idx + 1) % count;
+      if (st->heat[prev] < 185) st->heat[prev] = 185;
+      if (st->heat[next] < 185) st->heat[next] = 185;
+    }
+  }
+
+  // Continuous crackling golden/white-hot firework ignitions
+  const uint8_t density = SEGMENT.intensity;
+  const unsigned attempts = 1U + (density / 96U);
+  for (unsigned a = 0; a < attempts; a++) {
+    if (hw_random8() < density) {
+      const unsigned idx = hw_random8(static_cast<uint8_t>(count));
+      const uint8_t peak = hw_random8(180, 255);
+      if (peak > st->heat[idx]) st->heat[idx] = peak;
+      st->whiteHot[idx] = (hw_random8() < 120) ? 1 : 0;
+      const uint8_t bloom = static_cast<uint8_t>(peak >> 1);
+      const unsigned prev = (idx + count - 1) % count;
+      const unsigned next = (idx + 1) % count;
+      if (bloom > st->heat[prev]) st->heat[prev] = bloom;
+      if (bloom > st->heat[next]) st->heat[next] = bloom;
+    }
+  }
+
+  // Initial full-ring white-gold impact flash (quadratic decay)
+  unsigned long flashMs = static_cast<unsigned long>(SEGMENT.custom1) * 4UL;
+  if (flashMs < 120UL) flashMs = 120UL;
+  uint8_t flashBlend = 0;
+  if (elapsed < flashMs) {
+    const float rem = 1.0f - (static_cast<float>(elapsed) / static_cast<float>(flashMs));
+    flashBlend = static_cast<uint8_t>(rem * rem * 255.0f + 0.5f);
+  }
+
+  const uint32_t amberCol = SEGCOLOR(0);
+  const uint32_t flashCol = SEGCOLOR(1) ? SEGCOLOR(1) : RGBW32(255, 230, 120, 255);
+  const uint32_t emberCol = SEGCOLOR(2);
+
+  // Subtle lively circular golden shimmer underneath the sparks
+  const float shimmerPhase = static_cast<float>(elapsed) * (0.004f + static_cast<float>(SEGMENT.speed) * 0.00003f);
+
+  for (unsigned i = 0; i < n; i++) {
+    const unsigned idx = i % count;
+    const float angle = (static_cast<float>(i) * 6.2831853f) / static_cast<float>(n);
+    const float wave = 0.5f + 0.5f * sinf(angle * 2.0f - shimmerPhase);
+    const uint8_t baseMix = static_cast<uint8_t>(70.0f + wave * 115.0f);
+    uint32_t col = color_blend(emberCol, amberCol, baseMix);
+
+    const uint8_t h = st->heat[idx];
+    if (h > 0) {
+      if (h < 145) {
+        const uint8_t b = static_cast<uint8_t>((static_cast<uint16_t>(h) * 255U) / 145U);
+        col = color_blend(col, amberCol, b);
+      } else {
+        const uint8_t b = static_cast<uint8_t>((static_cast<uint16_t>(h - 145) * 255U) / 110U);
+        const uint32_t peakCol = st->whiteHot[idx] ? flashCol : color_blend(amberCol, flashCol, 150);
+        col = color_blend(amberCol, peakCol, b);
+      }
+    }
+
+    if (flashBlend > 0) {
+      col = color_blend(col, flashCol, flashBlend);
+    }
+
+    SEGMENT.setPixelColor(i, col);
+  }
+}
+
+static const char _data_FX_MODE_ITG_CROWN_PRESTIGE[] PROGMEM =
+  "ITG Crown Prestige@Orbit speed,Burst rate,Rainbow mix,Top LED,,Intro sweep;Gold,Diamond,Bg;!;01;sx=145,ix=165,c1=190,c2=0,o1=1";
+
+/*
+ * Grand #1 Machine Record celebration tailored for a 12-IC circular subwoofer ring:
+ *   - Phase 1 (0..480ms, if o1 checked): symmetrical bottom->top golden fanfare sweep
+ *     converging at the 12 o'clock crown in a brilliant diamond white-gold starburst.
+ *   - Phase 2 (ongoing): shimmering rich-gold dual orbiting crown chase with a 12 o'clock
+ *     halo shimmer, punctuated by expanding circular prismatic rainbow & diamond-white fireworks.
+ *   - Orbit speed (sx): golden crown orbit velocity
+ *   - Burst rate  (ix): firework spawn rate
+ *   - Rainbow mix (c1): 0 = pure gold/diamond prestige, 255 = vivid prismatic rainbow fireworks
+ *   - Top LED     (c2): LED index at 12 o'clock / noon crown (default 0)
+ *   - Intro sweep (o1): checked = open with bottom->top crown fanfare sweep
+ */
+static void mode_itg_crown_prestige() {
+  const unsigned n = SEGLEN;
+  if (n == 0) return;
+
+  constexpr unsigned MAX_BURSTS = 3;
+  struct CrownBurst {
+    uint8_t       active;
+    uint8_t       center;
+    uint8_t       hue;
+    uint8_t       isDiamond;
+    unsigned long startMs;
+  };
+  struct CrownState {
+    unsigned long startMs;
+    unsigned long lastBurstMs;
+    uint16_t      burstCount;
+    CrownBurst    bursts[MAX_BURSTS];
+  };
+
+  if (!SEGENV.allocateData(sizeof(CrownState))) {
+    SEGMENT.fill(SEGCOLOR(0));
+    return;
+  }
+  CrownState* st = reinterpret_cast<CrownState*>(SEGENV.data);
+  const unsigned long now = millis();
+
+  if (SEGENV.call == 0 || st->startMs == 0) {
+    st->startMs     = now;
+    st->lastBurstMs = now;
+    st->burstCount  = 0;
+    for (unsigned b = 0; b < MAX_BURSTS; b++) {
+      st->bursts[b].active = 0;
+    }
+  }
+
+  const unsigned long elapsed = now - st->startMs;
+  const int topIdx = static_cast<int>(SEGMENT.custom2 % n);
+  const float half = (n > 1) ? static_cast<float>(n / 2) : 1.0f;
+
+  const uint32_t goldCol    = SEGCOLOR(0);
+  const uint32_t diamondCol = SEGCOLOR(1) ? SEGCOLOR(1) : RGBW32(255, 240, 190, 255);
+  const uint32_t bgCol      = SEGCOLOR(2);
+  const uint8_t  rainbowMix = SEGMENT.custom1;
+
+  // Phase 1: Symmetrical bottom->top golden fanfare sweep meeting at 12 o'clock crown
+  constexpr unsigned long SWEEP_MS = 480UL;
+  constexpr unsigned long FLASH_MS = 220UL;
+  if (SEGMENT.check1 && elapsed < SWEEP_MS) {
+    const float p = static_cast<float>(elapsed) / static_cast<float>(SWEEP_MS);
+    for (unsigned i = 0; i < n; i++) {
+      int d = (static_cast<int>(i) - topIdx + static_cast<int>(n)) % static_cast<int>(n);
+      int distFromTop = (d <= static_cast<int>(n / 2)) ? d : (static_cast<int>(n) - d);
+      float pos = (half - static_cast<float>(distFromTop)) / half;  // 0 = bottom, 1 = top crown
+
+      float diff = p - pos;
+      uint32_t col = bgCol;
+      if (diff >= -0.18f) {
+        if (fabsf(diff) < 0.22f) {
+          float crest = 1.0f - (fabsf(diff) / 0.22f);
+          col = color_blend(goldCol, diamondCol, static_cast<uint8_t>(crest * 255.0f));
+        } else if (diff > 0.0f) {
+          uint8_t trail = static_cast<uint8_t>(max(90.0f, 235.0f - diff * 140.0f));
+          col = color_blend(bgCol, goldCol, trail);
+        } else {
+          uint8_t lead = static_cast<uint8_t>(((diff + 0.18f) / 0.18f) * 180.0f);
+          col = color_blend(bgCol, goldCol, lead);
+        }
+      }
+      SEGMENT.setPixelColor(i, col);
+    }
+    return;
+  }
+
+  // Spawn circular rainbow & diamond firework bursts after intro sweep completes
+  constexpr unsigned long BURST_DUR_MS = 620UL;
+  const unsigned long minIntervalMs = 220UL + (static_cast<unsigned long>(255U - SEGMENT.intensity) * 3UL);
+  const unsigned long postSweepMs   = SEGMENT.check1 ? (elapsed > SWEEP_MS ? elapsed - SWEEP_MS : 0UL) : elapsed;
+
+  if (postSweepMs >= 160UL && (now - st->lastBurstMs) >= minIntervalMs) {
+    for (unsigned b = 0; b < MAX_BURSTS; b++) {
+      if (!st->bursts[b].active) {
+        st->bursts[b].active    = 1;
+        st->bursts[b].startMs   = now;
+        st->bursts[b].isDiamond = ((st->burstCount % 3U) == 2U) ? 1 : 0;
+        if (st->bursts[b].isDiamond) {
+          int jitter = static_cast<int>(hw_random8(5)) - 2;
+          st->bursts[b].center = static_cast<uint8_t>((topIdx + jitter + static_cast<int>(n)) % static_cast<int>(n));
+        } else {
+          st->bursts[b].center = hw_random8(static_cast<uint8_t>(n));
+        }
+        st->bursts[b].hue = static_cast<uint8_t>((st->burstCount * 97U + hw_random8(24)) & 0xFFU);
+        st->burstCount++;
+        st->lastBurstMs = now;
+        break;
+      }
+    }
+  }
+
+  // Expire finished bursts
+  for (unsigned b = 0; b < MAX_BURSTS; b++) {
+    if (st->bursts[b].active && (now - st->bursts[b].startMs) >= BURST_DUR_MS) {
+      st->bursts[b].active = 0;
+    }
+  }
+
+  // Crown convergence starburst overlay immediately following the intro sweep
+  float crownFlash = 0.0f;
+  if (SEGMENT.check1 && elapsed >= SWEEP_MS && elapsed < (SWEEP_MS + FLASH_MS)) {
+    float rem = 1.0f - static_cast<float>(elapsed - SWEEP_MS) / static_cast<float>(FLASH_MS);
+    crownFlash = rem * rem;
+  }
+
+  // Dual orbiting golden crests + subtle 12 o'clock crown halo
+  const float orbitSpeed = 0.0014f + static_cast<float>(SEGMENT.speed) * 0.000018f;
+  const float orbitPhase = static_cast<float>(elapsed) * orbitSpeed;
+  const float crownPulse = 0.5f + 0.5f * sinf(static_cast<float>(elapsed) * 0.0065f);
+
+  for (unsigned i = 0; i < n; i++) {
+    const float angle = (static_cast<float>(i) * 6.2831853f) / static_cast<float>(n);
+    const float wave = 0.5f + 0.5f * cosf(angle * 2.0f - orbitPhase);
+    const float shaped = wave * wave;
+    uint8_t goldMix = static_cast<uint8_t>(85.0f + shaped * 170.0f);
+    uint32_t col = color_blend(bgCol, goldCol, goldMix);
+
+    // Subtle 12 o'clock crown shimmer (topIdx & ±1)
+    int dTop = (static_cast<int>(i) - topIdx + static_cast<int>(n)) % static_cast<int>(n);
+    int distTop = (dTop <= static_cast<int>(n / 2)) ? dTop : (static_cast<int>(n) - dTop);
+    if (distTop <= 1) {
+      float halo = (distTop == 0 ? 1.0f : 0.45f) * (0.28f + 0.35f * crownPulse);
+      col = color_blend(col, diamondCol, static_cast<uint8_t>(halo * 255.0f));
+    }
+
+    // Intro crown starburst bloom radiating outward from 12 o'clock
+    if (crownFlash > 0.01f && distTop <= 3) {
+      float falloff = 1.0f - (static_cast<float>(distTop) / 4.0f);
+      uint8_t fb = static_cast<uint8_t>(crownFlash * falloff * 255.0f);
+      col = color_blend(col, diamondCol, fb);
+    }
+
+    // Overlay active circular rainbow / diamond firework bursts
+    for (unsigned b = 0; b < MAX_BURSTS; b++) {
+      if (!st->bursts[b].active) continue;
+      const float age = static_cast<float>(now - st->bursts[b].startMs) / static_cast<float>(BURST_DUR_MS);
+      const float radius = age * 2.6f;
+      int dc = (static_cast<int>(i) - static_cast<int>(st->bursts[b].center) + static_cast<int>(n)) % static_cast<int>(n);
+      int dist = (dc <= static_cast<int>(n / 2)) ? dc : (static_cast<int>(n) - dc);
+
+      float ringDist = fabsf(static_cast<float>(dist) - radius);
+      if (ringDist < 1.15f) {
+        float env = (1.0f - age) * (1.0f - (ringDist / 1.15f));
+        if (env > 0.01f) {
+          uint32_t burstCol;
+          if (st->bursts[b].isDiamond || age < 0.16f) {
+            burstCol = diamondCol;
+          } else {
+            CRGB rgb;
+            hsv2rgb_spectrum(CHSV(static_cast<uint8_t>(st->bursts[b].hue + dist * 22U), 245, 255), rgb);
+            uint32_t rainbowCol = RGBW32(rgb.r, rgb.g, rgb.b, 0);
+            burstCol = color_blend(diamondCol, rainbowCol, rainbowMix);
+          }
+          uint8_t blendAmt = static_cast<uint8_t>(min(255.0f, env * 320.0f));
+          col = color_blend(col, burstCol, blendAmt);
+        }
+      }
+    }
+
+    SEGMENT.setPixelColor(i, col);
+  }
+}
+
 /*
  * ITG Dedicab Sub-Lights Usermod (itg_subs)
  *
@@ -198,6 +517,11 @@ static void mode_itg_boss_checker() {
  *     {"itg_subs":{"preset":"stock_itg","io_toggle":true}}
  *   P1 timed FEC (returns to P1's prior base preset + color; P2 untouched):
  *     {"itg_subs":{"left":{"game_event":"FEC","sec":6}}}
+ *   P1 mid-song Toasty (default 2s, tt_in 150ms, tt_out 450ms if omitted):
+ *     {"itg_subs":{"left":{"game_event":"toasty","sec":2,"next_preset":"stock_itg","next_io_toggle":true,"next_col":"#FF0093","tt_in":150,"tt_out":400}}}
+ *   Stage-end PB / Machine Record celebrations (default 6s / 8s, tt_in 200ms, tt_out 1000ms):
+ *     {"itg_subs":{"left":{"game_event":"personal_best","next_preset":"eval","next_io_toggle":false}}}
+ *     {"itg_subs":{"game_event":"machine_record","next_preset":"eval","next_io_toggle":false}}
  *   Simultaneous P1 FC + P2 FFC:
  *     {"itg_subs":{"left":{"game_event":"FC","sec":6},"right":{"game_event":"FFC","sec":6}}}
  *   Song start event landing in themed stock_itg + io_toggle:
@@ -291,6 +615,7 @@ class ITGSubsUsermod : public Usermod {
       BpmOverride   pendingBpm;
       uint16_t      pendingTransitionMs  = 0;
       bool          pendingAllowMultiSeg = false;
+      bool          pendingForceReset    = false;
 
       // Currently applied preset metadata & overrides on this side (0 = unknown / externally modified)
       uint8_t       appliedPresetId        = 0;
@@ -406,7 +731,7 @@ class ITGSubsUsermod : public Usermod {
     }
 
     // Derive a deep dark shadow shade (~10% brightness) from a primary color so single-RGB
-    // palette presets (like music_select) render ~50% bright / ~50% dark via pal=3 (* Colors 1&2).
+    // palette presets (like music_select & eval) wrap symmetrically via pal=4 (* Color Gradient).
     static uint32_t deriveDarkShadow(uint32_t primary) {
       const uint8_t r = R(primary);
       const uint8_t g = G(primary);
@@ -454,17 +779,21 @@ class ITGSubsUsermod : public Usermod {
             outMask = 0x01;
             outPal  = 2;  // * Color 1
           } else {
-            // * Colors 1&2 -> CRGBPalette16(prim, prim, dark, dark): ~50% bright / ~50% dark
+            // * Color Gradient -> CRGBPalette16(ter=prim, sec=dark, prim=prim):
+            // 0..8 bright->dark, 8..15 dark->bright, 15->0 bright->bright (symmetric, zero wrap cliff)
             outColors[0] = ov.colors[0];
             outColors[1] = deriveDarkShadow(ov.colors[0]);
-            outMask = 0x03;
-            outPal  = 3;  // * Colors 1&2
+            outColors[2] = ov.colors[0];
+            outMask = 0x07;
+            outPal  = 4;  // * Color Gradient
           }
         } else if (ov.count == 2) {
+          // * Color Gradient -> CRGBPalette16(ter=c0, sec=c1, prim=c0): symmetric seamless wrap
           outColors[0] = ov.colors[0];
           outColors[1] = ov.colors[1];
-          outMask = 0x03;
-          outPal  = 3;    // * Colors 1&2
+          outColors[2] = ov.colors[0];
+          outMask = 0x07;
+          outPal  = 4;    // * Color Gradient
         } else {
           outColors[0] = ov.colors[0];
           outColors[1] = ov.colors[1];
@@ -544,7 +873,8 @@ class ITGSubsUsermod : public Usermod {
                                  uint16_t segLen, uint16_t frameTime,
                                  const BpmOverride& ov, uint8_t& outSpeed) {
       if (!ov.active()) return false;
-      if (fx == FX_MODE_STATIC || fx == s_ringFillFxId || fx == s_bossCheckerFxId) return false;
+      if (fx == FX_MODE_STATIC || fx == s_ringFillFxId || fx == s_bossCheckerFxId ||
+          fx == s_toastyBurstFxId || fx == s_crownPrestigeFxId) return false;
       if (segLen == 0) segLen = 1;
       if (frameTime == 0) frameTime = FRAMETIME_FIXED;
 
@@ -703,6 +1033,29 @@ class ITGSubsUsermod : public Usermod {
       }
     }
 
+    struct DefaultEventTiming {
+      float    sec;
+      uint16_t ttInMs;
+      uint16_t ttOutMs;
+    };
+
+    static bool getDefaultEventTiming(const char* name, DefaultEventTiming& out) {
+      if (!name || !name[0]) return false;
+      if (strcasecmp(name, "toasty") == 0) {
+        out = {2.0f, 150, 450};
+        return true;
+      }
+      if (strcasecmp(name, "personal_best") == 0) {
+        out = {6.0f, 200, 1000};
+        return true;
+      }
+      if (strcasecmp(name, "machine_record") == 0) {
+        out = {8.0f, 200, 1000};
+        return true;
+      }
+      return false;
+    }
+
     static bool isNumericString(const char* s) {
       if (!s || !s[0]) return false;
       for (const char* p = s; *p; ++p) {
@@ -845,7 +1198,7 @@ class ITGSubsUsermod : public Usermod {
     // optionally apply RAM color/palette and BPM overrides, and apply strictly to targetSeg.
     // Returns true when handled (or unresolvable so we don't spin); false only if JSON lock was busy.
     bool applyPresetToSegment(const char* nameOrId, const ColorOverride& colorOv, const BpmOverride& bpmOv,
-                              uint8_t targetSeg, uint16_t transitionMs, bool allowMultiSeg) {
+                              uint8_t targetSeg, uint16_t transitionMs, bool allowMultiSeg, bool forceReset = false) {
       if (targetSeg >= strip.getSegmentsNum()) return true;
 
       uint8_t presetId = resolvePresetId(nameOrId);
@@ -858,13 +1211,25 @@ class ITGSubsUsermod : public Usermod {
         const bool colorSame = (sides[targetSeg].appliedColor == colorOv);
         const bool bpmSame   = (sides[targetSeg].appliedBpm == bpmOv);
 
-        // Already running this exact preset, color, & BPM override -> no-op (no restart, no FS read)
+        // Already running this exact preset, color, & BPM override -> no-op unless re-triggering a game_event
         if (colorSame && bpmSame) {
+          if (!forceReset) {
+            return true;
+          }
+          Segment& seg = strip.getSegment(targetSeg);
+          applyingInternal = true;
+          if (transitionMs > 0) {
+            strip.setTransition(transitionMs);
+            jsonTransitionOnce = true;
+          }
+          seg.markForReset();
+          applyingInternal = false;
+          strip.trigger();
           return true;
         }
 
         // Fast path: same preset, color unchanged or can crossfade in place, and/or BPM changed ->
-        // update in place without markForReset() or flash reload.
+        // update in place without markForReset() (unless forceReset) or flash reload.
         // (If color changed to empty or shrank on basePal < 2, fall through to reload saved slots.)
         const uint8_t basePal = sides[targetSeg].appliedPresetPal;
         const bool colorCanFastPath = colorSame ||
@@ -893,7 +1258,7 @@ class ITGSubsUsermod : public Usermod {
           if (!bpmSame) {
             const uint8_t fx = sides[targetSeg].appliedPresetFx;
             if (fx == s_bossCheckerFxId) {
-              setBossRuntime(targetSeg, bpmOv, false);
+              setBossRuntime(targetSeg, bpmOv, forceReset);
             } else {
               setBossRuntime(targetSeg, BpmOverride{}, false);
               uint8_t newSpeed = sides[targetSeg].appliedPresetSpeed;
@@ -907,6 +1272,10 @@ class ITGSubsUsermod : public Usermod {
               }
               seg.speed = newSpeed;
             }
+          }
+
+          if (forceReset) {
+            seg.markForReset();
           }
 
           stateUpdated(CALL_MODE_NO_NOTIFY);
@@ -1114,29 +1483,39 @@ class ITGSubsUsermod : public Usermod {
     }
 
     void queueSidePreset(uint8_t s, const char* presetName, const ColorOverride& colorOv,
-                         const BpmOverride& bpmOv, uint16_t transitionMs, bool allowMultiSeg) {
+                         const BpmOverride& bpmOv, uint16_t transitionMs, bool allowMultiSeg,
+                         bool forceReset = false) {
       if (s >= NUM_SIDES || !presetName || !presetName[0]) return;
       strlcpy(sides[s].pendingPreset, presetName, NAME_LEN);
       sides[s].pendingColor         = colorOv;
       sides[s].pendingBpm           = bpmOv;
       sides[s].pendingTransitionMs  = transitionMs;
       sides[s].pendingAllowMultiSeg = allowMultiSeg;
+      sides[s].pendingForceReset    = forceReset;
       sides[s].pendingApply         = true;
     }
 
     void applyCommandToSide(uint8_t s, JsonObjectConst cmd, bool allowMultiSeg) {
       if (s >= NUM_SIDES || cmd.isNull()) return;
 
-      uint16_t ttInMs = !cmd[F("tt_in")].isNull() ? cmd[F("tt_in")].as<uint16_t>() : (cmd[F("tt")] | 0);
+      const bool hasTtIn = !cmd[F("tt_in")].isNull();
+      const bool hasTt   = !cmd[F("tt")].isNull();
+      uint16_t ttInMs = hasTtIn ? cmd[F("tt_in")].as<uint16_t>() : (hasTt ? cmd[F("tt")].as<uint16_t>() : 0);
 
-      // 1) Timed game_event (requires positive "sec" duration; preserves underlying base state)
+      // 1) Timed game_event (uses per-event fallback defaults for toasty/personal_best/machine_record if omitted)
       if (!cmd[F("game_event")].isNull()) {
-        float sec = cmd[F("sec")] | 0.0f;
-        if (sec <= 0.0f) return;  // Guard: game_event requires a positive duration
-
         char evtBuf[NAME_LEN];
         copyPresetValue(cmd[F("game_event")], evtBuf, sizeof(evtBuf));
         if (!evtBuf[0]) return;
+
+        DefaultEventTiming defTiming{0.0f, 0, 0};
+        const bool hasDef = getDefaultEventTiming(evtBuf, defTiming);
+
+        float sec = !cmd[F("sec")].isNull() ? cmd[F("sec")].as<float>() : (hasDef ? defTiming.sec : 0.0f);
+        if (sec <= 0.0f) return;  // Guard: game_event requires a positive duration
+
+        const uint16_t evtTtInMs  = (hasTtIn || hasTt) ? ttInMs : (hasDef ? defTiming.ttInMs : 0);
+        const uint16_t evtTtOutMs = !cmd[F("tt_out")].isNull() ? cmd[F("tt_out")].as<uint16_t>() : (hasDef ? defTiming.ttOutMs : 0);
 
         SideState& st = sides[s];
         st.eventActive     = true;
@@ -1148,7 +1527,7 @@ class ITGSubsUsermod : public Usermod {
         parseBpmFields(cmd, F("bpm"), F("beats"), st.eventBpm, true);
         st.eventStartMs    = millis();
         st.eventDurationMs = static_cast<uint32_t>(sec * 1000.0f);
-        st.eventOutroMs    = cmd[F("tt_out")] | 0;
+        st.eventOutroMs    = evtTtOutMs;
 
         st.nextColor.clear();
         st.nextBpm.clear();
@@ -1173,14 +1552,20 @@ class ITGSubsUsermod : public Usermod {
 
 #ifdef WLED_QEMU_SIM
         if (st.hasNextPreset) {
-          st.nextQemuGameplayBpm = st.nextBpm.active() ? st.nextBpm.bpm
-                                                       : (st.eventBpm.active() ? st.eventBpm.bpm : 0.0f);
+          if (st.nextBpm.active()) {
+            st.nextQemuGameplayBpm = st.nextBpm.bpm;
+          } else if (st.eventBpm.active()) {
+            st.nextQemuGameplayBpm = st.eventBpm.bpm;
+          } else {
+            const bool targetIo = st.hasNextIoToggle ? st.nextIoToggle : st.baseIoToggle;
+            st.nextQemuGameplayBpm = targetIo ? st.qemuGameplayBpm : 0.0f;
+          }
         } else {
           st.nextQemuGameplayBpm = 0.0f;
         }
 #endif
 
-        queueSidePreset(s, st.eventPreset, st.eventColor, st.eventBpm, ttInMs, allowMultiSeg);
+        queueSidePreset(s, st.eventPreset, st.eventColor, st.eventBpm, evtTtInMs, allowMultiSeg, true);
         return;
       }
 
@@ -1327,8 +1712,10 @@ class ITGSubsUsermod : public Usermod {
   public:
     void setup() override {
       if (!effectRegistered) {
-        s_ringFillFxId    = strip.addEffect(255, &mode_itg_ring_fill, _data_FX_MODE_ITG_RING_FILL);
-        s_bossCheckerFxId = strip.addEffect(255, &mode_itg_boss_checker, _data_FX_MODE_ITG_BOSS_CHECKER);
+        s_ringFillFxId      = strip.addEffect(255, &mode_itg_ring_fill,      _data_FX_MODE_ITG_RING_FILL);
+        s_bossCheckerFxId   = strip.addEffect(255, &mode_itg_boss_checker,   _data_FX_MODE_ITG_BOSS_CHECKER);
+        s_toastyBurstFxId   = strip.addEffect(255, &mode_itg_toasty_burst,   _data_FX_MODE_ITG_TOASTY_BURST);
+        s_crownPrestigeFxId = strip.addEffect(255, &mode_itg_crown_prestige, _data_FX_MODE_ITG_CROWN_PRESTIGE);
         effectRegistered = true;
       }
 
@@ -1462,8 +1849,10 @@ class ITGSubsUsermod : public Usermod {
         for (uint8_t s = 0; s < NUM_SIDES; s++) {
           if (sides[s].pendingApply) {
             if (applyPresetToSegment(sides[s].pendingPreset, sides[s].pendingColor, sides[s].pendingBpm, s,
-                                     sides[s].pendingTransitionMs, sides[s].pendingAllowMultiSeg)) {
-              sides[s].pendingApply = false;
+                                     sides[s].pendingTransitionMs, sides[s].pendingAllowMultiSeg,
+                                     sides[s].pendingForceReset)) {
+              sides[s].pendingApply      = false;
+              sides[s].pendingForceReset = false;
             }
           }
         }
