@@ -336,6 +336,13 @@ void WLED::loop()
   loops++;
   lastRun = millis();
 #endif        // WLED_DEBUG
+
+#if defined(WLED_QEMU_SIM) && defined(ARDUINO_ARCH_ESP32)
+  // Block loopTask so FreeRTOS IDLE1 executes WAITI instead of busy-spinning QEMU TCG at 100%.
+  // 10ms (~100 Hz) while a /sim viewer is streaming live LEDs; 50ms (~20 Hz) when no viewer is attached.
+  extern bool qemuWsLiveActive();
+  delay(qemuWsLiveActive() ? 10 : 50);
+#endif
 }
 
 #if WLED_WATCHDOG_TIMEOUT > 0

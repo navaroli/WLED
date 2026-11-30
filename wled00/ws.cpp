@@ -20,6 +20,7 @@ static unsigned long wsLastLiveTime = 0;
 
 #ifdef WLED_QEMU_SIM
 #define WS_LIVE_INTERVAL 33
+bool qemuWsLiveActive() { return wsLiveClientId != 0; }
 #else
 #define WS_LIVE_INTERVAL 40
 #endif
