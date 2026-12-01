@@ -2,6 +2,12 @@
 #include <math.h>
 #include <vector>
 
+#ifdef WLED_QEMU_SIM
+  #ifndef ITG_SUBS_UDP_PORT
+    #define ITG_SUBS_UDP_PORT 21325
+  #endif
+#endif
+
 struct BossCheckerRuntime {
   float         bpm       = 0.0f;   // 0 = use preset sx; else 30.0..300.0
   float         beats     = 4.0f;   // beats per checkerboard swap (default 4.0)
@@ -654,7 +660,10 @@ class ITGSubsUsermod : public Usermod {
     uint16_t      simBpm                       = 0;      // 0 = manual on/off; 30..300 = BPM oscillation
     unsigned long lastSimToggleMs              = 0;
 #ifdef WLED_QEMU_SIM
-    bool          autoSimBpm                   = false;  // true when simIO/simBpm was auto-enabled by gameplay BPM
+    bool          autoSimBpm                   = false;  // true when QEMU auto-BPM oscillator is armed/active
+    bool          manualSimBpmMode             = false;  // true when user explicitly enabled sim_bpm > 0
+    WiFiUDP       bassUdp;
+    bool          udpStarted                   = false;
 #endif
     bool          applyingInternal             = false;
     bool          preserveAppliedOnStateChange = false;
@@ -1663,8 +1672,50 @@ class ITGSubsUsermod : public Usermod {
     }
 
 #ifdef WLED_QEMU_SIM
-    void syncQemuAutoSimBpm(unsigned long now) {
-      // Never override an active manual simIO session explicitly toggled by the user
+    void startBassUdp() {
+      if (udpStarted || !WLED_CONNECTED) return;
+      if (bassUdp.begin(ITG_SUBS_UDP_PORT)) {
+        udpStarted = true;
+        Serial.printf("[itg_subs] Listening for 1-byte UDP bass on port %u\n",
+                      static_cast<unsigned>(ITG_SUBS_UDP_PORT));
+      }
+    }
+
+    void pollBassUdp() {
+      if (!udpStarted) {
+        if (WLED_CONNECTED) startBassUdp();
+        if (!udpStarted) return;
+      }
+      bool gotUdp = false;
+      bool latestBass = simBass;
+      int pktLen = 0;
+      uint8_t drained = 0;
+      while (drained < 64 && (pktLen = bassUdp.parsePacket()) > 0) {
+        drained++;
+        uint8_t buf[16];
+        int toRead = (pktLen < static_cast<int>(sizeof(buf))) ? pktLen : static_cast<int>(sizeof(buf));
+        int n = bassUdp.read(buf, toRead);
+        if (n >= 1) {
+          latestBass = (buf[0] != 0);
+          gotUdp = true;
+        }
+        bassUdp.flush();
+      }
+      if (gotUdp) {
+        const bool changed = (!simIO || simBpm != 0 || simBass != latestBass);
+        simIO            = true;
+        simBpm           = 0;
+        simBass          = latestBass;
+        autoSimBpm       = false;
+        manualSimBpmMode = false;
+        if (changed) {
+          strip.trigger();
+        }
+      }
+    }
+
+    void syncQemuAutoSimBpm(unsigned long now, bool resetBeatPhase = false) {
+      // Never fight manual bass mode (explicit HTTP bass / sim_bpm:0 / UDP bridge)
       if (simIO && !autoSimBpm) return;
 
       float activeBpm   = 0.0f;
@@ -1675,10 +1726,19 @@ class ITGSubsUsermod : public Usermod {
         const SideState& st = sides[s];
         if (st.eventActive) {
           anyEvent = true;
+          const bool nextIo = st.hasNextIoToggle ? st.nextIoToggle : st.baseIoToggle;
+          if (nextIo && st.nextQemuGameplayBpm > activeBpm) {
+            activeBpm = st.nextQemuGameplayBpm;
+          } else if (manualSimBpmMode && st.eventBpm.active() && st.eventBpm.bpm > activeBpm) {
+            activeBpm = st.eventBpm.bpm;
+          }
           continue;
         }
         if (st.baseIoToggle) {
           anyIoToggle = true;
+          const float b = st.baseBpm.active() ? st.baseBpm.bpm : st.qemuGameplayBpm;
+          if (b > activeBpm) activeBpm = b;
+        } else if (manualSimBpmMode) {
           const float b = st.baseBpm.active() ? st.baseBpm.bpm : st.qemuGameplayBpm;
           if (b > activeBpm) activeBpm = b;
         }
@@ -1689,7 +1749,7 @@ class ITGSubsUsermod : public Usermod {
         if (clamped < 30)  clamped = 30;
         if (clamped > 300) clamped = 300;
         const uint16_t targetBpm = static_cast<uint16_t>(clamped);
-        if (!simIO || simBpm != targetBpm) {
+        if (!simIO || simBpm != targetBpm || resetBeatPhase) {
           simIO           = true;
           autoSimBpm      = true;
           simBpm          = targetBpm;
@@ -1697,7 +1757,7 @@ class ITGSubsUsermod : public Usermod {
           lastSimToggleMs = now;
           strip.trigger();
         }
-      } else if (autoSimBpm && !anyEvent) {
+      } else if (autoSimBpm && !manualSimBpmMode && !anyEvent) {
         if (!anyIoToggle || activeBpm <= 0.0f) {
           simIO      = false;
           autoSimBpm = false;
@@ -1726,6 +1786,8 @@ class ITGSubsUsermod : public Usermod {
       lastSimToggleMs              = 0;
 #ifdef WLED_QEMU_SIM
       autoSimBpm                   = false;
+      manualSimBpmMode             = false;
+      udpStarted                   = false;
 #endif
       preserveAppliedOnStateChange = false;
       configurePin();
@@ -1762,6 +1824,12 @@ class ITGSubsUsermod : public Usermod {
       strip.trigger();
     }
 
+#ifdef WLED_QEMU_SIM
+    void connected() override {
+      startBassUdp();
+    }
+#endif
+
     void loop() override {
       if (!initDone || !enabled) return;
 
@@ -1775,6 +1843,11 @@ class ITGSubsUsermod : public Usermod {
           refreshPresetCache();
         }
       }
+
+#ifdef WLED_QEMU_SIM
+      // Drain any 1-byte UDP bass packets before driving the oscillator
+      pollBassUdp();
+#endif
 
       // Poll hardware IO33 or drive drift-free BPM simulation oscillator (50% duty cycle at simBpm)
       if (simIO) {
@@ -1838,7 +1911,7 @@ class ITGSubsUsermod : public Usermod {
       }
 #ifdef WLED_QEMU_SIM
       if (anyEventExpired) {
-        syncQemuAutoSimBpm(now);
+        syncQemuAutoSimBpm(now, true);
       }
 #else
       (void)anyEventExpired;
@@ -2010,36 +2083,65 @@ class ITGSubsUsermod : public Usermod {
       }
 
       // Live RAM-only simulation toggles (zero flash writes)
-      const bool explicitSimCmd = !obj[F("sim")].isNull() || !obj[F("sim_bpm")].isNull() || !obj[F("bass")].isNull();
-#ifdef WLED_QEMU_SIM
-      if (explicitSimCmd) {
-        autoSimBpm = false;
-      }
-#else
-      (void)explicitSimCmd;
-#endif
-      if (!obj[F("sim")].isNull()) {
+      const bool hasSimCmd    = !obj[F("sim")].isNull();
+      const bool hasSimBpmCmd = !obj[F("sim_bpm")].isNull();
+      const bool hasBassCmd   = !obj[F("bass")].isNull();
+      const bool explicitSimCmd = hasSimCmd || hasSimBpmCmd || hasBassCmd;
+      bool setPositiveSimBpm = false;
+
+      if (hasSimCmd) {
         simIO = obj[F("sim")].as<bool>();
         if (!simIO) {
           simBass = false;
           simBpm  = 0;
+#ifdef WLED_QEMU_SIM
+          autoSimBpm       = false;
+          manualSimBpmMode = false;
+#endif
         }
       }
-      if (!obj[F("sim_bpm")].isNull()) {
+      if (hasSimBpmCmd) {
         int bpm = obj[F("sim_bpm")].as<int>();
         if (bpm <= 0) {
           simBpm = 0;
+#ifdef WLED_QEMU_SIM
+          autoSimBpm       = false;
+          manualSimBpmMode = false;
+#endif
         } else {
           if (bpm < 30)  bpm = 30;
           if (bpm > 300) bpm = 300;
-          simBpm          = static_cast<uint16_t>(bpm);
-          lastSimToggleMs = millis();
-          simBass         = true;
+          simBpm            = static_cast<uint16_t>(bpm);
+          lastSimToggleMs   = millis();
+          simBass           = true;
+          setPositiveSimBpm = true;
+#ifdef WLED_QEMU_SIM
+          if (simIO) {
+            autoSimBpm       = true;
+            manualSimBpmMode = true;
+          }
+#endif
         }
       }
-      if (!obj[F("bass")].isNull()) {
+      if (hasBassCmd) {
+        // Explicit manual bass bool switches out of auto-BPM oscillator mode so it won't fight live bridges
+        if (!setPositiveSimBpm) {
+          simBpm = 0;
+#ifdef WLED_QEMU_SIM
+          autoSimBpm       = false;
+          manualSimBpmMode = false;
+#endif
+        }
         simBass = obj[F("bass")].as<bool>();
+      } else if (hasSimCmd && simIO && !hasSimBpmCmd && simBpm == 0) {
+#ifdef WLED_QEMU_SIM
+        autoSimBpm       = false;
+        manualSimBpmMode = false;
+#endif
       }
+#ifndef WLED_QEMU_SIM
+      (void)explicitSimCmd;
+#endif
 
       bool hasLeft  = obj[F("left")].is<JsonObject>();
       bool hasRight = obj[F("right")].is<JsonObject>();
