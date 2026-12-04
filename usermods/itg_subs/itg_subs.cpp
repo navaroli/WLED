@@ -2,6 +2,10 @@
 #include <math.h>
 #include <vector>
 
+#ifndef ITG_SUBS_CTRL_UDP_PORT
+  #define ITG_SUBS_CTRL_UDP_PORT 21327
+#endif
+
 #ifdef WLED_QEMU_SIM
   #ifndef ITG_SUBS_UDP_PORT
     #define ITG_SUBS_UDP_PORT 21325
@@ -592,6 +596,27 @@ class ITGSubsUsermod : public Usermod {
       }
     };
 
+    struct ColorCalParams {
+      uint8_t r            = 255;
+      uint8_t g            = 255;
+      uint8_t b            = 255;
+      bool    norm         = true;
+      float   targetGamma  = 2.0f;
+      bool    wledGammaOn  = false;
+      float   wledGammaVal = 2.8f;
+
+      bool operator==(const ColorCalParams& o) const {
+        return r == o.r && g == o.g && b == o.b && norm == o.norm &&
+               wledGammaOn == o.wledGammaOn &&
+               fabsf(targetGamma - o.targetGamma) < 0.005f &&
+               fabsf(wledGammaVal - o.wledGammaVal) < 0.005f;
+      }
+
+      bool operator!=(const ColorCalParams& o) const {
+        return !(*this == o);
+      }
+    };
+
     struct SideState {
       // Base state (RAM)
       char          basePreset[NAME_LEN]     = "stock_itg";
@@ -613,6 +638,7 @@ class ITGSubsUsermod : public Usermod {
       bool          hasNextIoToggle = false;
       bool          nextIoToggle    = true;
       uint16_t      eventOutroMs    = 0;
+      bool          bootPendingTimer = false;
 
       // Pending preset load queue (independent per side)
       bool          pendingApply         = false;
@@ -624,14 +650,15 @@ class ITGSubsUsermod : public Usermod {
       bool          pendingForceReset    = false;
 
       // Currently applied preset metadata & overrides on this side (0 = unknown / externally modified)
-      uint8_t       appliedPresetId        = 0;
-      uint8_t       appliedPresetPal       = 0;
-      uint8_t       appliedPresetFx        = 0;
-      uint8_t       appliedPresetSpeed     = DEFAULT_SPEED;
-      uint8_t       appliedPresetIntensity = DEFAULT_INTENSITY;
-      bool          appliedPresetCheck1    = false;
-      ColorOverride appliedColor;
-      BpmOverride   appliedBpm;
+      uint8_t        appliedPresetId        = 0;
+      uint8_t        appliedPresetPal       = 0;
+      uint8_t        appliedPresetFx        = 0;
+      uint8_t        appliedPresetSpeed     = DEFAULT_SPEED;
+      uint8_t        appliedPresetIntensity = DEFAULT_INTENSITY;
+      bool           appliedPresetCheck1    = false;
+      ColorOverride  appliedColor;
+      ColorCalParams appliedCal;
+      BpmOverride    appliedBpm;
 
 #ifdef WLED_QEMU_SIM
       // Effective gameplay BPM tracked for QEMU automatic IO33 simulation
@@ -641,13 +668,30 @@ class ITGSubsUsermod : public Usermod {
 #endif
     };
 
+#ifdef WLED_QEMU_SIM
+    static constexpr uint8_t DEFAULT_CAL_R = 255;
+    static constexpr uint8_t DEFAULT_CAL_G = 255;
+    static constexpr uint8_t DEFAULT_CAL_B = 255;
+#else
+    static constexpr uint8_t DEFAULT_CAL_R = 255;
+    static constexpr uint8_t DEFAULT_CAL_G = 145;
+    static constexpr uint8_t DEFAULT_CAL_B = 200;
+#endif
+
     // Persistent config (saved in cfg.json via Config -> Usermods -> ITGSubs)
     bool     enabled       = true;
-    int8_t   ioPin         = 33;          // GL-C-016WL-D extended header IO33
-    bool     activeLow     = true;        // PC817 pulls OUT -> GND (LOW) when 12V is ON
-    uint16_t debounceMs    = 5;           // Short EMI glitch filter
-    String   defaultPreset = "stock_itg"; // Boot default preset name or ID
-    uint8_t  offScale      = 0;           // 0 = blackout when IO is OFF; 1..254 = dim glow
+    int8_t   ioPin         = 33;            // GL-C-016WL-D extended header IO33
+    bool     activeLow     = true;          // PC817 pulls OUT -> GND (LOW) when 12V is ON
+    uint16_t debounceMs    = 5;             // Short EMI glitch filter
+    String   defaultPreset  = "stock_itg";   // Boot default preset name or ID
+    String   bootAnimPreset = "song_start";  // Boot power-on animation preset (blank = off)
+    float    bootAnimSec    = 3.0f;          // Boot animation duration in seconds (0 = off)
+    uint8_t  offScale       = 0;             // 0 = blackout when IO is OFF; 1..254 = dim glow
+    uint8_t  calR          = DEFAULT_CAL_R; // API col Red balance (0..255)
+    uint8_t  calG          = DEFAULT_CAL_G; // API col Green balance (0..255)
+    uint8_t  calB          = DEFAULT_CAL_B; // API col Blue balance (0..255)
+    bool     colNorm       = true;          // Peak-normalize primary RGB API col to 255
+    float    colGamma      = 2.0f;          // Target effective color gamma (0 = off, else 0.5..3.0)
 
     // Runtime state (100% RAM, zero flash writes; sim flags always reset to false on boot)
     int8_t        allocatedPin                 = -1;
@@ -659,6 +703,11 @@ class ITGSubsUsermod : public Usermod {
     bool          simBass                      = false;
     uint16_t      simBpm                       = 0;      // 0 = manual on/off; 30..300 = BPM oscillation
     unsigned long lastSimToggleMs              = 0;
+    WiFiUDP       ctrlUdp;
+    bool          ctrlUdpStarted               = false;
+    uint32_t      lastCtrlUdpGen               = 0;
+    uint32_t      lastCtrlUdpSeq               = 0;
+    uint32_t      ctrlUdpPackets               = 0;
 #ifdef WLED_QEMU_SIM
     bool          autoSimBpm                   = false;  // true when QEMU auto-BPM oscillator is armed/active
     bool          manualSimBpmMode             = false;  // true when user explicitly enabled sim_bpm > 0
@@ -668,6 +717,8 @@ class ITGSubsUsermod : public Usermod {
     bool          applyingInternal             = false;
     bool          preserveAppliedOnStateChange = false;
     bool          effectRegistered             = false;
+    uint8_t       bootLoopTicks                = 0;
+    unsigned long setupDoneMs                  = 0;
 
     SideState sides[NUM_SIDES];
 
@@ -739,8 +790,62 @@ class ITGSubsUsermod : public Usermod {
       }
     }
 
-    // Derive a deep dark shadow shade (~10% brightness) from a primary color so single-RGB
-    // palette presets (like music_select & eval) wrap symmetrically via pal=4 (* Color Gradient).
+    ColorCalParams currentColorCal() const {
+      ColorCalParams c;
+      c.r            = calR;
+      c.g            = calG;
+      c.b            = calB;
+      c.norm         = colNorm;
+      c.targetGamma  = colGamma;
+      c.wledGammaOn  = gammaCorrectCol;
+      c.wledGammaVal = gammaCorrectVal;
+      return c;
+    }
+
+    static uint32_t normalizePrimaryRgb(uint32_t c) {
+      const uint8_t r = R(c);
+      const uint8_t g = G(c);
+      const uint8_t b = B(c);
+      const uint8_t w = W(c);
+      if (w > 0) return c;  // Leave explicit RGBW / pure-white colors untouched
+      const uint8_t m = max(r, max(g, b));
+      if (m == 0 || m == 255) return c;
+      const uint8_t nr = static_cast<uint8_t>((static_cast<uint16_t>(r) * 255U + (m >> 1)) / m);
+      const uint8_t ng = static_cast<uint8_t>((static_cast<uint16_t>(g) * 255U + (m >> 1)) / m);
+      const uint8_t nb = static_cast<uint8_t>((static_cast<uint16_t>(b) * 255U + (m >> 1)) / m);
+      return RGBW32(nr, ng, nb, 0);
+    }
+
+    static uint8_t calibrateChannel(uint8_t ch, uint8_t gain, bool applyGammaLift, float gammaExp) {
+      if (ch == 0 || gain == 0) return 0;
+      uint8_t lifted = ch;
+      if (applyGammaLift && ch < 255) {
+        const float f = powf(static_cast<float>(ch) / 255.0f, gammaExp) * 255.0f;
+        lifted = clampByte(static_cast<int>(lroundf(f)));
+      }
+      return static_cast<uint8_t>((static_cast<uint16_t>(lifted) * static_cast<uint16_t>(gain) + 127U) / 255U);
+    }
+
+    static uint32_t calibrateOverrideColor(uint32_t c, const ColorCalParams& cal) {
+      const uint8_t r = R(c);
+      const uint8_t g = G(c);
+      const uint8_t b = B(c);
+      const uint8_t w = W(c);
+      if (r == 0 && g == 0 && b == 0) return c;  // Pure black or pure white-channel
+
+      const bool applyGammaLift = cal.wledGammaOn && cal.targetGamma > 0.1f &&
+                                  cal.wledGammaVal > 0.1f &&
+                                  fabsf(cal.targetGamma - cal.wledGammaVal) >= 0.01f;
+      const float gammaExp = applyGammaLift ? (cal.targetGamma / cal.wledGammaVal) : 1.0f;
+
+      const uint8_t cr = calibrateChannel(r, cal.r, applyGammaLift, gammaExp);
+      const uint8_t cg = calibrateChannel(g, cal.g, applyGammaLift, gammaExp);
+      const uint8_t cb = calibrateChannel(b, cal.b, applyGammaLift, gammaExp);
+      return RGBW32(cr, cg, cb, w);
+    }
+
+    // Derive a deep dark shadow shade (~10% brightness, same hue) from a primary color so
+    // single-RGB palette presets (like music_select & eval) wrap symmetrically via pal=4.
     static uint32_t deriveDarkShadow(uint32_t primary) {
       const uint8_t r = R(primary);
       const uint8_t g = G(primary);
@@ -761,59 +866,66 @@ class ITGSubsUsermod : public Usermod {
         return fast_color_scale(RGBW32(r, g, b, 0), 26);
       }
 
-      // Deep shadow shade (-12/256 ≈ -17° hue, rich saturation, ~10% brightness)
+      // Deep shadow shade (same hue so purple never shifts to blue, rich saturation, ~10% value)
       uint16_t s2 = static_cast<uint16_t>(hsv.s) + 25U;
       if (s2 > 255U) s2 = 255U;
       uint8_t v2 = static_cast<uint8_t>((static_cast<uint16_t>(hsv.v) * 26U) / 255U);
       if (v2 < 8 && hsv.v > 0) v2 = 8;
-      CHSV h2(static_cast<uint8_t>(hsv.h - 12), static_cast<uint8_t>(s2), v2);
+      CHSV h2(hsv.h, static_cast<uint8_t>(s2), v2);
       CRGB rgb2;
       hsv2rgb_spectrum(h2, rgb2);
       return RGBW32(rgb2.r, rgb2.g, rgb2.b, 0);
     }
 
-    // Resolve final segment color slots, write-mask, and palette ID for a non-empty ColorOverride.
-    static void resolveColorAndPalette(uint8_t basePal, const ColorOverride& ov,
+    // Resolve final calibrated segment color slots, write-mask, and palette ID for a non-empty ColorOverride.
+    static void resolveColorAndPalette(uint8_t basePal, const ColorOverride& ov, const ColorCalParams& cal,
                                        uint32_t outColors[3], uint8_t& outMask, uint8_t& outPal) {
       outColors[0] = outColors[1] = outColors[2] = 0;
       outMask = 0;
       outPal  = basePal;
       if (ov.count == 0) return;
 
+      const uint32_t c0 = cal.norm ? normalizePrimaryRgb(ov.colors[0]) : ov.colors[0];
+
       const bool isPaletteDriven = (basePal >= 2);  // 2..5 color palettes or >=6 fixed/custom palettes
       if (isPaletteDriven) {
         if (ov.count == 1) {
           if (basePal == 2) {
-            outColors[0] = ov.colors[0];
+            outColors[0] = calibrateOverrideColor(c0, cal);
             outMask = 0x01;
             outPal  = 2;  // * Color 1
           } else {
             // * Color Gradient -> CRGBPalette16(ter=prim, sec=dark, prim=prim):
             // 0..8 bright->dark, 8..15 dark->bright, 15->0 bright->bright (symmetric, zero wrap cliff)
-            outColors[0] = ov.colors[0];
-            outColors[1] = deriveDarkShadow(ov.colors[0]);
-            outColors[2] = ov.colors[0];
+            const uint32_t primCal = calibrateOverrideColor(c0, cal);
+            const uint32_t darkCal = calibrateOverrideColor(deriveDarkShadow(c0), cal);
+            outColors[0] = primCal;
+            outColors[1] = darkCal;
+            outColors[2] = primCal;
             outMask = 0x07;
             outPal  = 4;  // * Color Gradient
           }
         } else if (ov.count == 2) {
           // * Color Gradient -> CRGBPalette16(ter=c0, sec=c1, prim=c0): symmetric seamless wrap
-          outColors[0] = ov.colors[0];
-          outColors[1] = ov.colors[1];
-          outColors[2] = ov.colors[0];
+          const uint32_t c0Cal = calibrateOverrideColor(c0, cal);
+          const uint32_t c1Cal = calibrateOverrideColor(ov.colors[1], cal);
+          outColors[0] = c0Cal;
+          outColors[1] = c1Cal;
+          outColors[2] = c0Cal;
           outMask = 0x07;
           outPal  = 4;    // * Color Gradient
         } else {
-          outColors[0] = ov.colors[0];
-          outColors[1] = ov.colors[1];
-          outColors[2] = ov.colors[2];
+          outColors[0] = calibrateOverrideColor(c0, cal);
+          outColors[1] = calibrateOverrideColor(ov.colors[1], cal);
+          outColors[2] = calibrateOverrideColor(ov.colors[2], cal);
           outMask = 0x07;
           outPal  = 4;    // * Color Gradient
         }
       } else {
         // Default palette (0) / direct-color effects: only replace explicitly supplied slots
         for (uint8_t i = 0; i < ov.count && i < 3; i++) {
-          outColors[i] = ov.colors[i];
+          const uint32_t src = (i == 0) ? c0 : ov.colors[i];
+          outColors[i] = calibrateOverrideColor(src, cal);
           outMask |= static_cast<uint8_t>(1U << i);
         }
         outPal = basePal;
@@ -1216,8 +1328,11 @@ class ITGSubsUsermod : public Usermod {
         return true;
       }
 
+      const ColorCalParams curCal = currentColorCal();
+
       if (targetSeg < NUM_SIDES && sides[targetSeg].appliedPresetId == presetId) {
-        const bool colorSame = (sides[targetSeg].appliedColor == colorOv);
+        const bool colorSame = (sides[targetSeg].appliedColor == colorOv) &&
+                               (colorOv.count == 0 || sides[targetSeg].appliedCal == curCal);
         const bool bpmSame   = (sides[targetSeg].appliedBpm == bpmOv);
 
         // Already running this exact preset, color, & BPM override -> no-op unless re-triggering a game_event
@@ -1252,7 +1367,7 @@ class ITGSubsUsermod : public Usermod {
             uint32_t outColors[3];
             uint8_t  outMask = 0;
             uint8_t  outPal  = basePal;
-            resolveColorAndPalette(basePal, colorOv, outColors, outMask, outPal);
+            resolveColorAndPalette(basePal, colorOv, curCal, outColors, outMask, outPal);
 
             strip.setTransition(transitionMs);
             jsonTransitionOnce = true;
@@ -1290,6 +1405,7 @@ class ITGSubsUsermod : public Usermod {
           stateUpdated(CALL_MODE_NO_NOTIFY);
           applyingInternal = false;
           sides[targetSeg].appliedColor = colorOv;
+          sides[targetSeg].appliedCal   = curCal;
           sides[targetSeg].appliedBpm   = bpmOv;
           strip.trigger();
           return true;
@@ -1375,7 +1491,7 @@ class ITGSubsUsermod : public Usermod {
             uint32_t outColors[3];
             uint8_t  outMask = 0;
             uint8_t  outPal  = presetPal;
-            resolveColorAndPalette(presetPal, colorOv, outColors, outMask, outPal);
+            resolveColorAndPalette(presetPal, colorOv, curCal, outColors, outMask, outPal);
 
             // Preserve any preset color slots that are not overridden
             uint32_t merged[3]  = {0, 0, 0};
@@ -1461,6 +1577,7 @@ class ITGSubsUsermod : public Usermod {
             sides[targetSeg].appliedPresetIntensity = presetIntensity;
             sides[targetSeg].appliedPresetCheck1    = presetCheck1;
             sides[targetSeg].appliedColor           = colorOv;
+            sides[targetSeg].appliedCal             = curCal;
             sides[targetSeg].appliedBpm             = bpmOv;
           }
         }
@@ -1504,6 +1621,20 @@ class ITGSubsUsermod : public Usermod {
       sides[s].pendingApply         = true;
     }
 
+    void reapplyActiveColorOverrides(uint16_t transitionMs) {
+      for (uint8_t s = 0; s < NUM_SIDES; s++) {
+        SideState& st = sides[s];
+        if (st.pendingApply) continue;
+        if (st.eventActive) {
+          if (st.eventColor.count > 0 && st.eventPreset[0]) {
+            queueSidePreset(s, st.eventPreset, st.eventColor, st.eventBpm, transitionMs, true, false);
+          }
+        } else if (st.baseColor.count > 0 && st.basePreset[0]) {
+          queueSidePreset(s, st.basePreset, st.baseColor, st.baseBpm, transitionMs, true, false);
+        }
+      }
+    }
+
     void applyCommandToSide(uint8_t s, JsonObjectConst cmd, bool allowMultiSeg) {
       if (s >= NUM_SIDES || cmd.isNull()) return;
 
@@ -1527,7 +1658,8 @@ class ITGSubsUsermod : public Usermod {
         const uint16_t evtTtOutMs = !cmd[F("tt_out")].isNull() ? cmd[F("tt_out")].as<uint16_t>() : (hasDef ? defTiming.ttOutMs : 0);
 
         SideState& st = sides[s];
-        st.eventActive     = true;
+        st.eventActive      = true;
+        st.bootPendingTimer = false;
         strlcpy(st.eventPreset, evtBuf, NAME_LEN);
         st.eventColor.clear();
         if (cmd.containsKey(F("col"))) {
@@ -1607,8 +1739,9 @@ class ITGSubsUsermod : public Usermod {
 
       // Preset and/or io_toggle update cancels any active game_event
       bool wasEvent = st.eventActive;
-      st.eventActive     = false;
-      st.eventPreset[0]  = '\0';
+      st.eventActive      = false;
+      st.bootPendingTimer = false;
+      st.eventPreset[0]   = '\0';
       st.eventColor.clear();
       st.eventBpm.clear();
       st.eventDurationMs = 0;
@@ -1668,6 +1801,86 @@ class ITGSubsUsermod : public Usermod {
         if (wasEvent || hasCol || hasBpm) {
           queueSidePreset(s, st.basePreset, st.baseColor, st.baseBpm, ttInMs, allowMultiSeg);
         }
+      }
+    }
+
+    void startCtrlUdp() {
+      if (ctrlUdpStarted || !WLED_CONNECTED) return;
+      if (ctrlUdp.begin(ITG_SUBS_CTRL_UDP_PORT)) {
+        ctrlUdpStarted = true;
+        Serial.printf("[itg_subs] Listening for UDP JSON control on port %u\n",
+                      static_cast<unsigned>(ITG_SUBS_CTRL_UDP_PORT));
+      }
+    }
+
+    void sendCtrlUdpAck(IPAddress remoteIp, uint16_t remotePort, uint32_t seq, const char* flag = nullptr) {
+      char ack[64];
+      int len;
+      if (flag && flag[0]) {
+        len = snprintf(ack, sizeof(ack), "{\"ok\":1,\"seq\":%lu,\"%s\":1}",
+                       static_cast<unsigned long>(seq), flag);
+      } else {
+        len = snprintf(ack, sizeof(ack), "{\"ok\":1,\"seq\":%lu}",
+                       static_cast<unsigned long>(seq));
+      }
+      if (len > 0 && len < static_cast<int>(sizeof(ack))) {
+        ctrlUdp.beginPacket(remoteIp, remotePort);
+        ctrlUdp.write(reinterpret_cast<const uint8_t*>(ack), static_cast<size_t>(len));
+        ctrlUdp.endPacket();
+      }
+    }
+
+    void pollCtrlUdp() {
+      if (!ctrlUdpStarted) {
+        if (WLED_CONNECTED) startCtrlUdp();
+        if (!ctrlUdpStarted) return;
+      }
+      int pktLen = 0;
+      uint8_t drained = 0;
+      while (drained < 16 && (pktLen = ctrlUdp.parsePacket()) > 0) {
+        drained++;
+        IPAddress remoteIp = ctrlUdp.remoteIP();
+        uint16_t remotePort = ctrlUdp.remotePort();
+        if (pktLen <= 1 || pktLen > 1024) {
+          ctrlUdp.flush();
+          continue;
+        }
+        char buf[1025];
+        int n = ctrlUdp.read(buf, pktLen);
+        ctrlUdp.flush();
+        if (n <= 1) continue;
+        buf[n] = '\0';
+
+        DynamicJsonDocument doc(1536);
+        DeserializationError err = deserializeJson(doc, buf, static_cast<size_t>(n));
+        if (err || !doc.is<JsonObject>()) continue;
+
+        JsonObject root = doc.as<JsonObject>();
+        const uint32_t seq = root[F("seq")] | 0UL;
+        const uint32_t gen = root[F("gen")] | 0UL;
+        bool shouldApply = true;
+        const char* ackFlag = nullptr;
+
+        if (seq > 0) {
+          if (gen != lastCtrlUdpGen) {
+            lastCtrlUdpGen = gen;
+            lastCtrlUdpSeq = seq;
+          } else if (seq == lastCtrlUdpSeq) {
+            shouldApply = false;
+            ackFlag = "dup";
+          } else if (static_cast<int32_t>(seq - lastCtrlUdpSeq) < 0) {
+            shouldApply = false;
+            ackFlag = "stale";
+          } else {
+            lastCtrlUdpSeq = seq;
+          }
+        }
+
+        ctrlUdpPackets++;
+        if (shouldApply) {
+          readFromJsonState(root);
+        }
+        sendCtrlUdpAck(remoteIp, remotePort, seq, ackFlag);
       }
     }
 
@@ -1784,6 +1997,10 @@ class ITGSubsUsermod : public Usermod {
       simBass                      = false;
       simBpm                       = 0;
       lastSimToggleMs              = 0;
+      ctrlUdpStarted               = false;
+      lastCtrlUdpGen               = 0;
+      lastCtrlUdpSeq               = 0;
+      ctrlUdpPackets               = 0;
 #ifdef WLED_QEMU_SIM
       autoSimBpm                   = false;
       manualSimBpmMode             = false;
@@ -1797,11 +2014,18 @@ class ITGSubsUsermod : public Usermod {
         sides[s].baseIoToggle = true;
         sides[s].baseColor.clear();
         sides[s].baseBpm.clear();
-        sides[s].eventActive  = false;
+        sides[s].eventActive      = false;
+        sides[s].bootPendingTimer = false;
+        sides[s].eventPreset[0]   = '\0';
         sides[s].eventColor.clear();
         sides[s].eventBpm.clear();
+        sides[s].eventDurationMs  = 0;
+        sides[s].eventOutroMs     = 0;
+        sides[s].hasNextPreset    = false;
+        sides[s].nextPreset[0]    = '\0';
         sides[s].nextColor.clear();
         sides[s].nextBpm.clear();
+        sides[s].hasNextIoToggle  = false;
         sides[s].appliedPresetId        = 0;
         sides[s].appliedPresetPal       = 0;
         sides[s].appliedPresetFx        = 0;
@@ -1815,26 +2039,38 @@ class ITGSubsUsermod : public Usermod {
         sides[s].nextQemuGameplayBpm    = 0.0f;
 #endif
         s_bossRt[s] = BossCheckerRuntime{};
-        if (enabled && sides[s].basePreset[0]) {
+        if (enabled && bootAnimPreset.length() > 0 && bootAnimSec > 0.0f) {
+          sides[s].eventActive      = true;
+          sides[s].bootPendingTimer = true;
+          strlcpy(sides[s].eventPreset, bootAnimPreset.c_str(), NAME_LEN);
+          sides[s].eventStartMs     = millis();
+          sides[s].eventDurationMs  = static_cast<uint32_t>(bootAnimSec * 1000.0f);
+          sides[s].eventOutroMs     = 300;
+          queueSidePreset(s, sides[s].eventPreset, sides[s].eventColor, sides[s].eventBpm, 0, true, true);
+        } else if (enabled && sides[s].basePreset[0]) {
           queueSidePreset(s, sides[s].basePreset, sides[s].baseColor, sides[s].baseBpm, 0, true);
         }
       }
 
+      bootLoopTicks = 0;
+      setupDoneMs   = millis();
       initDone = true;
       strip.trigger();
     }
 
-#ifdef WLED_QEMU_SIM
     void connected() override {
+      startCtrlUdp();
+#ifdef WLED_QEMU_SIM
       startBassUdp();
-    }
 #endif
+    }
 
     void loop() override {
       if (!initDone || !enabled) return;
 
       preserveAppliedOnStateChange = false;
       const unsigned long now = millis();
+      if (bootLoopTicks < 255) bootLoopTicks++;
 
       // Keep preset name->ID cache synchronized with WLED UI edits (read-only)
       if (!cacheLoaded || presetsModifiedTime != cachedPresetsModTime) {
@@ -1843,6 +2079,9 @@ class ITGSubsUsermod : public Usermod {
           refreshPresetCache();
         }
       }
+
+      // Poll low-latency UDP JSON control packets (port 21327) before applying queued presets
+      pollCtrlUdp();
 
 #ifdef WLED_QEMU_SIM
       // Drain any 1-byte UDP bass packets before driving the oscillator
@@ -1875,7 +2114,7 @@ class ITGSubsUsermod : public Usermod {
       bool anyEventExpired = false;
       for (uint8_t s = 0; s < NUM_SIDES; s++) {
         SideState& st = sides[s];
-        if (st.eventActive && st.eventDurationMs > 0 && (now - st.eventStartMs >= st.eventDurationMs)) {
+        if (st.eventActive && !st.bootPendingTimer && st.eventDurationMs > 0 && (now - st.eventStartMs >= st.eventDurationMs)) {
           anyEventExpired    = true;
           st.eventActive     = false;
           st.eventPreset[0]  = '\0';
@@ -1917,15 +2156,40 @@ class ITGSubsUsermod : public Usermod {
       (void)anyEventExpired;
 #endif
 
-      // Apply pending remapped presets (only once preset cache is loaded so names resolve)
+      // Apply pending remapped presets (only once preset cache is loaded so names resolve).
+      // Wait for WLED's own handlePresets() boot preset pass on loop tick 1 so it creates both
+      // segments and does not overwrite our boot animation right after we apply it.
       if (cacheLoaded) {
+        const bool wledBootDone = (bootLoopTicks >= 2) &&
+                                  (::bootPreset == 0 || currentPreset != 0 || (now - setupDoneMs >= 500));
         for (uint8_t s = 0; s < NUM_SIDES; s++) {
           if (sides[s].pendingApply) {
+            if (sides[s].bootPendingTimer) {
+              if (!wledBootDone) continue;
+              if (resolvePresetId(sides[s].pendingPreset) == 0) {
+                // Configured boot preset not found; fall back immediately to base preset
+                sides[s].bootPendingTimer  = false;
+                sides[s].eventActive       = false;
+                sides[s].eventPreset[0]    = '\0';
+                sides[s].eventDurationMs   = 0;
+                sides[s].eventOutroMs      = 0;
+                sides[s].pendingApply      = false;
+                sides[s].pendingForceReset = false;
+                if (sides[s].basePreset[0]) {
+                  queueSidePreset(s, sides[s].basePreset, sides[s].baseColor, sides[s].baseBpm, 0, true);
+                }
+                continue;
+              }
+            }
             if (applyPresetToSegment(sides[s].pendingPreset, sides[s].pendingColor, sides[s].pendingBpm, s,
                                      sides[s].pendingTransitionMs, sides[s].pendingAllowMultiSeg,
                                      sides[s].pendingForceReset)) {
               sides[s].pendingApply      = false;
               sides[s].pendingForceReset = false;
+              if (sides[s].bootPendingTimer) {
+                sides[s].bootPendingTimer = false;
+                sides[s].eventStartMs     = now;
+              }
             }
           }
         }
@@ -1939,6 +2203,16 @@ class ITGSubsUsermod : public Usermod {
       const uint8_t numSegs = strip.getSegmentsNum();
 
       for (uint8_t s = 0; s < NUM_SIDES && s < numSegs; s++) {
+        // Keep strip dark for the 1 tick while waiting for WLED bootPreset to finish before bootAnimPreset starts.
+        if (sides[s].bootPendingTimer) {
+          const Segment& seg = strip.getSegment(s);
+          if (seg.isActive()) {
+            for (uint16_t i = seg.start; i < seg.stop; i++) {
+              strip.setPixelColor(i, 0);
+            }
+          }
+          continue;
+        }
         // Gate side s only when no game_event is running, io_toggle is enabled, bass is OFF,
         // and the active preset is not brightness_preview (which always ignores IO33).
         if (sides[s].eventActive || !sides[s].baseIoToggle || bassActive ||
@@ -1995,12 +2269,20 @@ class ITGSubsUsermod : public Usermod {
       JsonObject obj = root[FPSTR(_jsonKey)];
       if (obj.isNull()) obj = root.createNestedObject(FPSTR(_jsonKey));
 
-      obj[F("bri")]     = bri;
-      obj[F("io")]      = getEffectiveBassActive();
-      obj[F("sim")]     = simIO;
-      obj[F("bass")]    = simBass;
-      obj[F("sim_bpm")] = simBpm;
-      obj[F("pin")]     = allocatedPin;
+      obj[F("bri")]       = bri;
+      obj[F("io")]        = getEffectiveBassActive();
+      obj[F("sim")]       = simIO;
+      obj[F("bass")]      = simBass;
+      obj[F("sim_bpm")]   = simBpm;
+      obj[F("pin")]           = allocatedPin;
+      obj[F("udp_ctrl_port")] = ITG_SUBS_CTRL_UDP_PORT;
+      obj[F("udp_ctrl_pkts")] = ctrlUdpPackets;
+      JsonArray calArr    = obj.createNestedArray(F("cal"));
+      calArr.add(calR);
+      calArr.add(calG);
+      calArr.add(calB);
+      obj[F("col_norm")]  = colNorm;
+      obj[F("col_gamma")] = colGamma;
 
       const char* sideKeys[NUM_SIDES] = {"left", "right"};
       for (uint8_t s = 0; s < NUM_SIDES; s++) {
@@ -2143,6 +2425,44 @@ class ITGSubsUsermod : public Usermod {
       (void)explicitSimCmd;
 #endif
 
+      // Live RAM-only WS2814 API color calibration (zero flash writes)
+      bool calChanged = false;
+      if (obj[F("cal")].is<JsonArray>()) {
+        JsonArray ca = obj[F("cal")].as<JsonArray>();
+        if (ca.size() >= 3) {
+          const uint8_t nr = clampByte(ca[0].as<int>());
+          const uint8_t ng = clampByte(ca[1].as<int>());
+          const uint8_t nb = clampByte(ca[2].as<int>());
+          if (nr != calR || ng != calG || nb != calB) {
+            calR = nr;
+            calG = ng;
+            calB = nb;
+            calChanged = true;
+          }
+        }
+      }
+      if (!obj[F("col_norm")].isNull()) {
+        const bool nn = obj[F("col_norm")].as<bool>();
+        if (nn != colNorm) {
+          colNorm = nn;
+          calChanged = true;
+        }
+      }
+      if (obj.containsKey(F("col_gamma"))) {
+        JsonVariantConst gv = obj[F("col_gamma")];
+        float ng = 0.0f;
+        if (!gv.isNull() && !(gv.is<bool>() && !gv.as<bool>())) {
+          const float v = gv.as<float>();
+          if (isfinite(v) && v > 0.0f) {
+            ng = clampFloat(v, 0.5f, 3.0f);
+          }
+        }
+        if (fabsf(ng - colGamma) >= 0.005f) {
+          colGamma = ng;
+          calChanged = true;
+        }
+      }
+
       bool hasLeft  = obj[F("left")].is<JsonObject>();
       bool hasRight = obj[F("right")].is<JsonObject>();
 
@@ -2155,6 +2475,11 @@ class ITGSubsUsermod : public Usermod {
       if (!hasLeft && !hasRight) {
         applyCommandToSide(0, obj, true);
         applyCommandToSide(1, obj, true);
+      }
+
+      if (calChanged) {
+        const uint16_t calTtMs = !obj[F("tt")].isNull() ? obj[F("tt")].as<uint16_t>() : 0;
+        reapplyActiveColorOverrides(calTtMs);
       }
 
 #ifdef WLED_QEMU_SIM
@@ -2174,7 +2499,14 @@ class ITGSubsUsermod : public Usermod {
       top[F("activeLow")]     = activeLow;
       top[F("debounceMs")]    = debounceMs;
       top[F("defaultPreset")] = defaultPreset;
+      top[F("bootPreset")]    = bootAnimPreset;
+      top[F("bootAnimSec")]   = bootAnimSec;
       top[F("offScale")]      = offScale;
+      top[F("calR")]          = calR;
+      top[F("calG")]          = calG;
+      top[F("calB")]          = calB;
+      top[F("colNorm")]       = colNorm;
+      top[F("colGamma")]      = colGamma;
     }
 
     bool readFromConfig(JsonObject& root) override {
@@ -2186,25 +2518,64 @@ class ITGSubsUsermod : public Usermod {
       bool     newActiveLow  = activeLow;
       uint16_t newDebounceMs = debounceMs;
       String   newDefPreset  = defaultPreset;
+      String   newBootPreset = bootAnimPreset;
+      float    newBootSec    = bootAnimSec;
       uint8_t  newOffScale   = offScale;
+      uint8_t  newCalR       = calR;
+      uint8_t  newCalG       = calG;
+      uint8_t  newCalB       = calB;
+      bool     newColNorm    = colNorm;
+      float    newColGamma   = colGamma;
 
       configComplete &= getJsonValue(top[FPSTR(_enabled)],    newEnabled, true);
       configComplete &= getJsonValue(top[F("pin")],           newPin, 33);
       configComplete &= getJsonValue(top[F("activeLow")],     newActiveLow, true);
       configComplete &= getJsonValue(top[F("debounceMs")],    newDebounceMs, 5);
       configComplete &= getJsonValue(top[F("defaultPreset")], newDefPreset, String(F("stock_itg")));
+      configComplete &= getJsonValue(top[F("bootPreset")],    newBootPreset, String(F("song_start")));
+      configComplete &= getJsonValue(top[F("bootAnimSec")],   newBootSec, 3.0f);
       configComplete &= getJsonValue(top[F("offScale")],      newOffScale, 0);
+      configComplete &= getJsonValue(top[F("calR")],          newCalR, DEFAULT_CAL_R);
+      configComplete &= getJsonValue(top[F("calG")],          newCalG, DEFAULT_CAL_G);
+      configComplete &= getJsonValue(top[F("calB")],          newCalB, DEFAULT_CAL_B);
+      configComplete &= getJsonValue(top[F("colNorm")],       newColNorm, true);
+      configComplete &= getJsonValue(top[F("colGamma")],      newColGamma, 2.0f);
 
-      bool pinChanged = (newPin != ioPin) || (newEnabled != enabled);
+      if (!isfinite(newBootSec) || newBootSec <= 0.0f) {
+        newBootSec = 0.0f;
+      } else {
+        newBootSec = clampFloat(newBootSec, 0.5f, 15.0f);
+      }
+
+      if (!isfinite(newColGamma) || newColGamma <= 0.0f) {
+        newColGamma = 0.0f;
+      } else {
+        newColGamma = clampFloat(newColGamma, 0.5f, 3.0f);
+      }
+
+      const bool pinChanged = (newPin != ioPin) || (newEnabled != enabled);
+      const bool calChanged = (newCalR != calR) || (newCalG != calG) || (newCalB != calB) ||
+                              (newColNorm != colNorm) || (fabsf(newColGamma - colGamma) >= 0.005f);
+
       enabled       = newEnabled;
       ioPin         = newPin;
       activeLow     = newActiveLow;
       debounceMs    = newDebounceMs;
-      defaultPreset = newDefPreset;
+      defaultPreset  = newDefPreset;
+      bootAnimPreset = newBootPreset;
+      bootAnimSec    = newBootSec;
       offScale      = newOffScale;
+      calR          = newCalR;
+      calG          = newCalG;
+      calB          = newCalB;
+      colNorm       = newColNorm;
+      colGamma      = newColGamma;
 
       if (initDone && pinChanged) {
         configurePin();
+      }
+      if (initDone && calChanged) {
+        reapplyActiveColorOverrides(0);
       }
       if (initDone) {
         strip.trigger();
@@ -2218,11 +2589,33 @@ class ITGSubsUsermod : public Usermod {
       oappend(F("addInfo('ITGSubs:activeLow',1,'<i>Checked for PC817 (OUT pulls to GND when 12V is ON)</i>');"));
       oappend(F("addInfo('ITGSubs:debounceMs',1,'<i>Glitch filter in ms (5ms recommended)</i>');"));
       oappend(F("addInfo('ITGSubs:defaultPreset',1,'<i>Boot default preset name or ID (e.g. stock_itg)</i>');"));
+      oappend(F("addInfo('ITGSubs:bootPreset',1,'<i>Power-on animation preset name or ID (e.g. song_start; blank to disable)</i>');"));
+      oappend(F("addInfo('ITGSubs:bootAnimSec',1,'<i>Power-on animation duration in seconds (default 3.0; 0 to disable)</i>');"));
       oappend(F("addInfo('ITGSubs:offScale',1,'<i>0 = blackout when OFF, 1-254 = dim glow</i>');"));
+      oappend(F("addInfo('ITGSubs:calR',1,'<i>API col Red gain 0-255 (default 255; live preview on edit, Save to persist)</i>');"));
+      oappend(F("addInfo('ITGSubs:calG',1,'<i>API col Green gain 0-255 (WS2814 default 145; lowers green tint on yellow/gold)</i>');"));
+      oappend(F("addInfo('ITGSubs:calB',1,'<i>API col Blue gain 0-255 (WS2814 default 200; keeps purple from shifting blue)</i>');"));
+      oappend(F("addInfo('ITGSubs:colNorm',1,'<i>Normalize primary RGB API col peak to 255 (brightens dim purples)</i>');"));
+      oappend(F("addInfo('ITGSubs:colGamma',1,'<i>Target color gamma for API col (default 2.0, 0 = off; un-crushes indigo/orange under WLED gamma 2.8)</i>');"));
+      // Live RAM-only preview when editing API color calibration fields (zero flash wear until Save)
+      oappend(F(
+        "(function(){"
+        "function q(n){return d.querySelector('input[name=\"ITGSubs:'+n+'\"]:not([type=hidden])');}"
+        "var r=q('calR'),g=q('calG'),b=q('calB'),nm=q('colNorm'),gm=q('colGamma'),ct;"
+        "if(!r||!g||!b||!nm||!gm)return;"
+        "function cb(v){v=parseInt(v,10);return isNaN(v)?255:(v<0?0:(v>255?255:v));}"
+        "function cg(v){v=parseFloat(v);return (isNaN(v)||v<=0)?0:(v<0.5?0.5:(v>3?3:v));}"
+        "function sendCal(){fetch(getURL('/json/state'),{method:'POST',headers:{'Content-Type':'application/json'},"
+        "body:JSON.stringify({itg_subs:{cal:[cb(r.value),cb(g.value),cb(b.value)],col_norm:!!nm.checked,col_gamma:cg(gm.value),tt:100}})});}"
+        "function schedCal(){clearTimeout(ct);ct=setTimeout(sendCal,80);}"
+        "[r,g,b,gm].forEach(function(x){x.addEventListener('input',schedCal);x.addEventListener('change',sendCal);});"
+        "nm.addEventListener('change',sendCal);"
+        "})();"
+      ));
       // Inject live RAM-only IO33 Simulation + Manual/BPM controls (no Save click / zero flash wear)
       oappend(F(
         "(function(){"
-        "var el=d.querySelector('input[name=\"ITGSubs:offScale\"]:not([type=hidden])');if(!el)return;"
+        "var el=d.querySelector('input[name=\"ITGSubs:colGamma\"]:not([type=hidden])')||d.querySelector('input[name=\"ITGSubs:offScale\"]:not([type=hidden])');if(!el)return;"
         "var box=d.createElement('div');box.style.marginTop='8px';"
         "box.innerHTML='<hr class=sml><b>Live Bench Test (RAM only, resets on reboot):</b><br>"
         "IO33 Simulation <input type=checkbox id=itgSim><br>"

@@ -233,6 +233,10 @@ static bool beginOTA(AsyncWebServerRequest *request, UpdateContext* context)
       return false;
   }
 
+  if (request->client()) {
+      request->client()->setRxTimeout(10); // default WebServer timeout is 3s; allow brief Wi-Fi stalls during OTA upload
+  }
+
   #if WLED_WATCHDOG_TIMEOUT > 0
   WLED::instance().disableWatchdog();
   #endif
