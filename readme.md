@@ -1,3 +1,18 @@
+> [!NOTE]
+> **ITG Dedicab Sub-Lights Fork (`itg-subs-16.0.1`)**  
+> This branch is a custom fork of upstream **WLED `v16.0.1`** built for the **In The Groove (ITG2) Dedicab** subwoofer LED upgrade (replacing stock 3kV neon tubes with 2× 24V WS2814 RGBW strips driven by a GLEDOPTO `GL-C-016WL-D` ESP32 controller + `PC817`-isolated `IO33` hardware bass gate).
+>
+> - **3D-Printed Rings & Standoffs, BOM, Wiring, Presets & Prebuilt OTA `.bin`:** [`navaroli/itg-dedicab-sub-lights`](https://github.com/navaroli/itg-dedicab-sub-lights)
+> - **What differs from upstream WLED `v16.0.1`:**
+>   - `usermods/itg_subs/itg_subs.cpp` — Independent `left` (Segment 0) / `right` (Segment 1) state, `<5 ms` zero-flash-wear `IO33` hardware bass gate (standalone MK6 + R21 compatible), timed `game_event` overlays with `next_*` transitions, RAM-only `col` / `bpm` / `bri` overrides, WS2814 API color calibration (`cal`, `col_norm`, `col_gamma`), low-latency UDP `21327` JSON control port with ACK & deduplication, and 4 custom effects (`ITG Ring Fill`, `ITG Boss Checker`, `ITG Toasty Burst`, `ITG Crown Prestige`).
+>   - `wled00/ota_update.cpp` — 10-second HTTP OTA upload timeout + ArduinoOTA enabled via `platformio_override.ini`.
+>   - `platformio_override.ini` — Custom PlatformIO build environments:
+>     - `itg_subs_esp32`: Production ESP32 firmware (`pio run -e itg_subs_esp32`)
+>     - `itg_subs_esp32_qemu`: QEMU OpenETH simulator target (`pio run -e itg_subs_esp32_qemu`, **do not flash onto physical ESP32 hardware**)
+> - **License:** Licensed under the **EUPL v1.2** (matching upstream WLED `v16.0.1`).
+
+---
+
 <p align="center">
   <img src="/images/wled_logo_akemi.png">
   <a href="https://github.com/wled-dev/WLED/releases"><img src="https://img.shields.io/github/release/wled-dev/WLED.svg?style=flat-square"></a>
