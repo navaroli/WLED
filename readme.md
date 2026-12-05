@@ -3,6 +3,7 @@
 > This branch is a custom fork of upstream **WLED `v16.0.1`** built for the **In The Groove (ITG2) Dedicab** subwoofer LED upgrade (replacing stock 3kV neon tubes with 2× 24V WS2814 RGBW strips driven by a GLEDOPTO `GL-C-016WL-D` ESP32 controller + `PC817`-isolated `IO33` hardware bass gate).
 >
 > - **3D-Printed Rings & Standoffs, BOM, Wiring, Presets & Prebuilt OTA `.bin`:** [`navaroli/itg-dedicab-sub-lights`](https://github.com/navaroli/itg-dedicab-sub-lights)
+> - **View exact diff vs. upstream `v16.0.1`:** [Compare `v16.0.1...itg-subs-16.0.1`](https://github.com/navaroli/WLED/compare/v16.0.1...itg-subs-16.0.1) *(ignore GitHub's default comparison against `wled/WLED:main`—this branch is based on the `v16.0.1` release tag)*
 > - **What differs from upstream WLED `v16.0.1`:**
 >   - `usermods/itg_subs/itg_subs.cpp` — Independent `left` (Segment 0) / `right` (Segment 1) state, `<5 ms` zero-flash-wear `IO33` hardware bass gate (standalone MK6 + R21 compatible), timed `game_event` overlays with `next_*` transitions, RAM-only `col` / `bpm` / `bri` overrides, WS2814 API color calibration (`cal`, `col_norm`, `col_gamma`), low-latency UDP `21327` JSON control port with ACK & deduplication, and 4 custom effects (`ITG Ring Fill`, `ITG Boss Checker`, `ITG Toasty Burst`, `ITG Crown Prestige`).
 >   - `wled00/ota_update.cpp` — 10-second HTTP OTA upload timeout + ArduinoOTA enabled via `platformio_override.ini`.
