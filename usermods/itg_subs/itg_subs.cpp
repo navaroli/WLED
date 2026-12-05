@@ -1222,9 +1222,17 @@ class ITGSubsUsermod : public Usermod {
       }
     }
 
+    // Wrap-safe elapsed ms helper that clamps negative deltas (e.g. from same-tick
+    // UDP commands or cross-core HTTP callbacks) to 0 instead of underflowing uint32_t.
+    static unsigned long safeElapsedMs(unsigned long nowMs, unsigned long startMs) {
+      const long diff = static_cast<long>(nowMs - startMs);
+      return (diff > 0) ? static_cast<unsigned long>(diff) : 0UL;
+    }
+
     uint32_t getRemainingEventMs(uint8_t s) const {
       if (s >= NUM_SIDES || !sides[s].eventActive || sides[s].eventDurationMs == 0) return 0;
-      unsigned long elapsed = millis() - sides[s].eventStartMs;
+      if (sides[s].bootPendingTimer) return sides[s].eventDurationMs;
+      const unsigned long elapsed = safeElapsedMs(millis(), sides[s].eventStartMs);
       return (elapsed >= sides[s].eventDurationMs) ? 0 : (sides[s].eventDurationMs - elapsed);
     }
 
@@ -2069,12 +2077,12 @@ class ITGSubsUsermod : public Usermod {
       if (!initDone || !enabled) return;
 
       preserveAppliedOnStateChange = false;
-      const unsigned long now = millis();
+      unsigned long now = millis();
       if (bootLoopTicks < 255) bootLoopTicks++;
 
       // Keep preset name->ID cache synchronized with WLED UI edits (read-only)
       if (!cacheLoaded || presetsModifiedTime != cachedPresetsModTime) {
-        if (now - lastCacheRetryMs >= 250) {
+        if (safeElapsedMs(now, lastCacheRetryMs) >= 250) {
           lastCacheRetryMs = now;
           refreshPresetCache();
         }
@@ -2088,10 +2096,14 @@ class ITGSubsUsermod : public Usermod {
       pollBassUdp();
 #endif
 
+      // Refresh timestamp after cache I/O & UDP command handling so newly started
+      // game_event or sim_bpm timers never compare against a stale `now < startMs`.
+      now = millis();
+
       // Poll hardware IO33 or drive drift-free BPM simulation oscillator (50% duty cycle at simBpm)
       if (simIO) {
         if (simBpm >= 30) {
-          const uint64_t halfBeats = (static_cast<uint64_t>(now - lastSimToggleMs) * static_cast<uint64_t>(simBpm)) / 30000ULL;
+          const uint64_t halfBeats = (static_cast<uint64_t>(safeElapsedMs(now, lastSimToggleMs)) * static_cast<uint64_t>(simBpm)) / 30000ULL;
           const bool wantBass = ((halfBeats & 1ULL) == 0ULL);
           if (wantBass != simBass) {
             simBass = wantBass;
@@ -2104,7 +2116,7 @@ class ITGSubsUsermod : public Usermod {
           rawHwState = active;
           lastRawChangeMs = now;
         }
-        if (rawHwState != hwIoActive && (now - lastRawChangeMs >= debounceMs)) {
+        if (rawHwState != hwIoActive && (safeElapsedMs(now, lastRawChangeMs) >= debounceMs)) {
           hwIoActive = rawHwState;
           strip.trigger();
         }
@@ -2114,7 +2126,7 @@ class ITGSubsUsermod : public Usermod {
       bool anyEventExpired = false;
       for (uint8_t s = 0; s < NUM_SIDES; s++) {
         SideState& st = sides[s];
-        if (st.eventActive && !st.bootPendingTimer && st.eventDurationMs > 0 && (now - st.eventStartMs >= st.eventDurationMs)) {
+        if (st.eventActive && !st.bootPendingTimer && st.eventDurationMs > 0 && (safeElapsedMs(now, st.eventStartMs) >= st.eventDurationMs)) {
           anyEventExpired    = true;
           st.eventActive     = false;
           st.eventPreset[0]  = '\0';
@@ -2161,7 +2173,7 @@ class ITGSubsUsermod : public Usermod {
       // segments and does not overwrite our boot animation right after we apply it.
       if (cacheLoaded) {
         const bool wledBootDone = (bootLoopTicks >= 2) &&
-                                  (::bootPreset == 0 || currentPreset != 0 || (now - setupDoneMs >= 500));
+                                  (::bootPreset == 0 || currentPreset != 0 || (safeElapsedMs(now, setupDoneMs) >= 500));
         for (uint8_t s = 0; s < NUM_SIDES; s++) {
           if (sides[s].pendingApply) {
             if (sides[s].bootPendingTimer) {
@@ -2188,7 +2200,7 @@ class ITGSubsUsermod : public Usermod {
               sides[s].pendingForceReset = false;
               if (sides[s].bootPendingTimer) {
                 sides[s].bootPendingTimer = false;
-                sides[s].eventStartMs     = now;
+                sides[s].eventStartMs     = millis();
               }
             }
           }
