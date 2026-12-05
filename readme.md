@@ -1,6 +1,6 @@
 > [!NOTE]
 > **ITG Dedicab Sub-Lights Fork (`itg-subs-16.0.1`)**  
-> This branch is a custom fork of upstream **WLED `v16.0.1`** built for the **In The Groove (ITG2) Dedicab** subwoofer LED upgrade (replacing stock 3kV neon tubes with 2× 24V WS2814 RGBW strips driven by a GLEDOPTO `GL-C-016WL-D` ESP32 controller + `PC817`-isolated `IO33` hardware bass gate).
+> This branch is a custom fork of upstream **WLED `v16.0.1`** built for the **In The Groove (ITG2) Dedicab** subwoofer LED upgrade (replacing stock high-voltage neon lights with 2× 24V WS2814 RGBW strips driven by a GLEDOPTO `GL-C-016WL-D` ESP32 controller + `PC817`-isolated `IO33` hardware bass gate).
 >
 > - **3D-Printed Rings & Standoffs, BOM, Wiring, Presets & Prebuilt OTA `.bin`:** [`navaroli/itg-dedicab-sub-lights`](https://github.com/navaroli/itg-dedicab-sub-lights)
 > - **View exact diff vs. upstream `v16.0.1`:** [Compare `v16.0.1...itg-subs-16.0.1`](https://github.com/navaroli/WLED/compare/v16.0.1...itg-subs-16.0.1) *(ignore GitHub's default comparison against `wled/WLED:main`—this branch is based on the `v16.0.1` release tag)*
